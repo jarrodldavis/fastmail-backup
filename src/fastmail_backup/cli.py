@@ -47,9 +47,16 @@ def export(
             help="Email/query page size.",
         ),
     ] = int(os.getenv("FASTMAIL_EXPORT_PAGE_SIZE", "100")),
+    quiet: Annotated[
+        bool,
+        typer.Option(
+            "--quiet",
+            help="Suppress progress output.",
+        ),
+    ] = False,
 ) -> None:
     """Export all Fastmail messages to .eml plus JSON metadata."""
-    config = ExportConfig(output=output, page_size=page_size, dry_run=dry_run)
+    config = ExportConfig(output=output, page_size=page_size, dry_run=dry_run, quiet=quiet)
 
     if config.dry_run:
         summary = build_dry_run_export(config.output)
@@ -61,10 +68,12 @@ def export(
         raise typer.BadParameter("FASTMAIL_API_TOKEN is required unless --dry-run is used.")
 
     client = FastmailJmapClient(token=token)
-    exporter = FastmailExporter(client=client, page_size=config.page_size)
+    progress = None if config.quiet else echo_progress
+    exporter = FastmailExporter(client=client, page_size=config.page_size, progress=progress)
     summary = exporter.export(config.output)
+    status = "interrupted" if summary.interrupted else "complete"
     typer.echo(
-        "Export complete: "
+        f"Export {status}: "
         f"{summary.exported_messages} messages, "
         f"{summary.failed_messages} failures, "
         f"{summary.output_dir}"
@@ -106,3 +115,7 @@ def read_1password_field(item_name: str, field_name: str) -> str:
     if not token:
         raise typer.BadParameter("1Password CLI returned an empty API token.")
     return token
+
+
+def echo_progress(message: str) -> None:
+    typer.echo(message, err=True)

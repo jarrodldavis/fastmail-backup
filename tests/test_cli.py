@@ -29,8 +29,8 @@ def test_export_cli_uses_fastmail_api_token_env(monkeypatch, tmp_path) -> None:
             seen["token"] = token
 
     class FakeExporter:
-        def __init__(self, client, page_size: int) -> None:
-            del client, page_size
+        def __init__(self, client, page_size: int, progress=None) -> None:
+            del client, page_size, progress
 
         def export(self, output):
             from fastmail_backup.exporter import ExportSummary
@@ -47,6 +47,60 @@ def test_export_cli_uses_fastmail_api_token_env(monkeypatch, tmp_path) -> None:
     assert seen["token"] == "env-secret"
 
 
+def test_export_cli_wires_progress_by_default(monkeypatch, tmp_path) -> None:
+    seen = {}
+
+    class FakeClient:
+        def __init__(self, token: str) -> None:
+            del token
+
+    class FakeExporter:
+        def __init__(self, client, page_size: int, progress=None) -> None:
+            del client, page_size
+            seen["progress"] = progress
+
+        def export(self, output):
+            from fastmail_backup.exporter import ExportSummary
+
+            return ExportSummary(output_dir=output, exported_messages=0, failed_messages=0)
+
+    monkeypatch.setattr("fastmail_backup.cli.FastmailJmapClient", FakeClient)
+    monkeypatch.setattr("fastmail_backup.cli.FastmailExporter", FakeExporter)
+    monkeypatch.setenv("FASTMAIL_API_TOKEN", "env-secret")
+
+    result = CliRunner().invoke(app, ["export", "--output", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert seen["progress"] is not None
+
+
+def test_export_cli_quiet_uses_no_progress(monkeypatch, tmp_path) -> None:
+    seen = {}
+
+    class FakeClient:
+        def __init__(self, token: str) -> None:
+            del token
+
+    class FakeExporter:
+        def __init__(self, client, page_size: int, progress=None) -> None:
+            del client, page_size
+            seen["progress"] = progress
+
+        def export(self, output):
+            from fastmail_backup.exporter import ExportSummary
+
+            return ExportSummary(output_dir=output, exported_messages=0, failed_messages=0)
+
+    monkeypatch.setattr("fastmail_backup.cli.FastmailJmapClient", FakeClient)
+    monkeypatch.setattr("fastmail_backup.cli.FastmailExporter", FakeExporter)
+    monkeypatch.setenv("FASTMAIL_API_TOKEN", "env-secret")
+
+    result = CliRunner().invoke(app, ["export", "--quiet", "--output", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert seen["progress"] is None
+
+
 def test_export_cli_uses_1password_lookup(monkeypatch, tmp_path) -> None:
     seen = {}
 
@@ -55,8 +109,8 @@ def test_export_cli_uses_1password_lookup(monkeypatch, tmp_path) -> None:
             seen["token"] = token
 
     class FakeExporter:
-        def __init__(self, client, page_size: int) -> None:
-            del client, page_size
+        def __init__(self, client, page_size: int, progress=None) -> None:
+            del client, page_size, progress
 
         def export(self, output):
             from fastmail_backup.exporter import ExportSummary

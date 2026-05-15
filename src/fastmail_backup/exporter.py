@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .jmap import JmapSession
 from .storage import message_path, sha256_bytes, utc_now, write_json, write_ndjson
@@ -42,13 +42,17 @@ class ExportSummary:
     output_dir: Path
     exported_messages: int
     failed_messages: int
+    interrupted: bool = False
 
 
 @dataclass(frozen=True)
 class EmailGetResult:
+    position: int
     ids: list[str]
     emails: list[dict[str, Any]]
     not_found: list[str]
+    count: int
+    total: int | None
 
 
 class EmailPageFetchError(RuntimeError):
@@ -59,9 +63,15 @@ class EmailPageFetchError(RuntimeError):
 
 
 class FastmailExporter:
-    def __init__(self, client: Any, page_size: int = 100) -> None:
+    def __init__(
+        self,
+        client: Any,
+        page_size: int = 100,
+        progress: Callable[[str], None] | None = None,
+    ) -> None:
         self.client = client
         self.page_size = page_size
+        self.progress = progress or noop_progress
 
     def export(self, output_dir: Path) -> ExportSummary:
         started_at = utc_now()
@@ -69,12 +79,23 @@ class FastmailExporter:
 
         session = self.client.get_session()
         mailboxes = self.fetch_mailboxes(session)
+        self.progress(f"Loaded {len(mailboxes)} mailboxes for {session.username}")
 
         records: list[dict[str, Any]] = []
         thread_rows: dict[str, list[str]] = defaultdict(list)
         errors: list[dict[str, Any]] = []
+        attempted_messages = 0
+        latest_total: int | None = None
+        interrupted = False
         try:
             for email_result in self.iter_email_pages(session):
+                latest_total = email_result.total
+                self.progress(
+                    "Fetched page "
+                    f"position={email_result.position} "
+                    f"count={email_result.count} "
+                    f"total={format_total(email_result.total)}"
+                )
                 batch_ids = email_result.ids
                 returned_ids = {email["id"] for email in email_result.emails}
                 missing_ids = sorted(set(batch_ids) - returned_ids - set(email_result.not_found))
@@ -89,11 +110,33 @@ class FastmailExporter:
                             thread_rows[record["threadId"]].append(record["id"])
                     except Exception as exc:  # noqa: BLE001
                         errors.append({"stage": "download", "id": email.get("id"), "error": str(exc)})
+                    attempted_messages += 1
+                    if attempted_messages % 100 == 0:
+                        self.progress(
+                            f"Exported {len(records)}/{format_total(latest_total)} messages, "
+                            f"{len(errors)} failures"
+                        )
         except EmailPageFetchError as exc:
             errors.append({"stage": "Email/query+Email/get", "position": exc.position, "error": str(exc.cause)})
+        except KeyboardInterrupt:
+            interrupted = True
+            errors.append(
+                {
+                    "stage": "interrupted",
+                    "exported_messages": len(records),
+                    "failed_messages": len(errors),
+                    "attempted_messages": attempted_messages,
+                }
+            )
 
-        self.write_indexes(output_dir, session, mailboxes, records, thread_rows, errors, started_at)
-        return ExportSummary(output_dir=output_dir, exported_messages=len(records), failed_messages=len(errors))
+        self.progress("Writing indexes...")
+        self.write_indexes(output_dir, session, mailboxes, records, thread_rows, errors, started_at, interrupted)
+        return ExportSummary(
+            output_dir=output_dir,
+            exported_messages=len(records),
+            failed_messages=len(errors),
+            interrupted=interrupted,
+        )
 
     def fetch_mailboxes(self, session: JmapSession) -> dict[str, dict[str, Any]]:
         result = self.client.call("Mailbox/get", {"accountId": session.account_id, "ids": None}, "mailboxes")
@@ -136,9 +179,12 @@ class FastmailExporter:
                 raise EmailPageFetchError(position=position, cause=exc) from exc
             if page_ids:
                 yield EmailGetResult(
+                    position=position,
                     ids=page_ids,
                     emails=get_result.get("list", []),
                     not_found=get_result.get("notFound", []),
+                    count=len(page_ids),
+                    total=query_result.get("total"),
                 )
             position += len(page_ids)
             total = query_result.get("total")
@@ -151,7 +197,14 @@ class FastmailExporter:
             {"accountId": session.account_id, "ids": ids, "properties": EMAIL_PROPERTIES},
             "emails",
         )
-        return EmailGetResult(ids=ids, emails=result.get("list", []), not_found=result.get("notFound", []))
+        return EmailGetResult(
+            position=0,
+            ids=ids,
+            emails=result.get("list", []),
+            not_found=result.get("notFound", []),
+            count=len(ids),
+            total=None,
+        )
 
     def export_email(
         self,
@@ -190,6 +243,7 @@ class FastmailExporter:
         thread_rows: dict[str, list[str]],
         errors: list[dict[str, Any]],
         started_at: datetime,
+        interrupted: bool = False,
     ) -> None:
         finished_at = utc_now()
         manifest = {
@@ -201,6 +255,7 @@ class FastmailExporter:
             "capabilities": session.raw.get("capabilities", {}),
             "total_messages": len(records),
             "failed_messages": len(errors),
+            "interrupted": interrupted,
         }
         write_json(output_dir / "manifest.json", manifest)
         write_json(output_dir / "mailboxes.json", mailboxes)
@@ -268,6 +323,14 @@ def build_message_record(
 
 def build_thread_rows(thread_rows: dict[str, list[str]]) -> list[dict[str, Any]]:
     return [{"threadId": thread_id, "messageIds": ids} for thread_id, ids in sorted(thread_rows.items())]
+
+
+def noop_progress(message: str) -> None:
+    del message
+
+
+def format_total(total: int | None) -> str:
+    return str(total) if total is not None else "?"
 
 
 def has_named_mailbox(

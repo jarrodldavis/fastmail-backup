@@ -57,6 +57,13 @@ docker compose run --rm app export --output /export
 The host receives artifacts in `./export`. Dependencies and caches stay inside
 Docker.
 
+Progress is printed to stderr while the export runs. Use `--quiet` to suppress
+progress output while keeping the final completion summary:
+
+```sh
+docker compose run --rm app export --quiet --output /export
+```
+
 ## Dry Run
 
 Dry-run writes a complete sample export without contacting Fastmail or requiring

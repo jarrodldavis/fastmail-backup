@@ -84,6 +84,21 @@ def test_exporter_uses_combined_query_get_pages(tmp_path: Path) -> None:
     assert len(list((tmp_path / "mail").rglob("*.eml"))) == 2
 
 
+def test_exporter_reports_progress_events(tmp_path: Path) -> None:
+    messages: list[str] = []
+    client = ManyMessagesClient(message_count=100)
+
+    summary = FastmailExporter(client, page_size=100, progress=messages.append).export(tmp_path)
+
+    assert summary.exported_messages == 100
+    assert messages == [
+        "Loaded 1 mailboxes for test@example.com",
+        "Fetched page position=0 count=100 total=100",
+        "Exported 100/100 messages, 0 failures",
+        "Writing indexes...",
+    ]
+
+
 def test_exporter_records_page_fetch_error_and_writes_partial_indexes(tmp_path: Path) -> None:
     client = FailingSecondPageClient(page_size=1)
     summary = FastmailExporter(client, page_size=1).export(tmp_path)
@@ -97,6 +112,24 @@ def test_exporter_records_page_fetch_error_and_writes_partial_indexes(tmp_path: 
     assert '"stage": "Email/query+Email/get"' in errors
     assert '"position": 1' in errors
     assert "page exploded" in errors
+
+
+def test_exporter_records_interrupt_and_writes_partial_indexes(tmp_path: Path) -> None:
+    client = InterruptingDownloadClient(page_size=2)
+
+    summary = FastmailExporter(client, page_size=2).export(tmp_path)
+
+    assert summary.interrupted is True
+    assert summary.exported_messages == 1
+    assert summary.failed_messages == 1
+    assert len(list((tmp_path / "mail").rglob("*.eml"))) == 1
+    assert (tmp_path / "manifest.json").exists()
+    assert (tmp_path / "messages.ndjson").exists()
+    assert (tmp_path / "threads.ndjson").exists()
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"stage": "interrupted"' in errors
+    assert '"exported_messages": 1' in errors
+    assert '"interrupted": true' in (tmp_path / "manifest.json").read_text()
 
 
 def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
@@ -269,6 +302,32 @@ class FailingSecondPageClient(PagedClient):
         if position == 1:
             raise RuntimeError("page exploded")
         return super().call_many(method_calls, using)
+
+
+class ManyMessagesClient(PagedClient):
+    def __init__(self, message_count: int) -> None:
+        super().__init__(page_size=message_count)
+        self.messages = [
+            sample_test_email(
+                f"e{index}",
+                f"b-{index}",
+                f"t{index}",
+                f"Message-ID: <{index}@example.com>\r\nSubject: {index}\r\n\r\nBody\r\n".encode(),
+            )
+            for index in range(message_count)
+        ]
+
+
+class InterruptingDownloadClient(PagedClient):
+    def __init__(self, page_size: int) -> None:
+        super().__init__(page_size)
+        self.download_count = 0
+
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        self.download_count += 1
+        if self.download_count == 2:
+            raise KeyboardInterrupt
+        return super().download_blob(blob_id, media_type, name)
 
 
 def sample_test_email(email_id: str, blob_id: str, thread_id: str, raw: bytes) -> dict:
