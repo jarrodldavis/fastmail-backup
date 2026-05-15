@@ -294,6 +294,30 @@ def test_exporter_downloads_page_concurrently_and_keeps_index_order(tmp_path: Pa
     assert [row["id"] for row in rows] == [f"e{index}" for index in range(8)]
 
 
+def test_exporter_orders_out_of_order_get_results_by_query_ids(tmp_path: Path) -> None:
+    client = OutOfOrderGetClient()
+
+    summary = FastmailExporter(client, page_size=3, download_workers=2).export(tmp_path)
+
+    assert summary.exported_messages == 3
+    rows = [json.loads(line) for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+    assert [row["id"] for row in rows] == ["a", "b", "c"]
+
+
+def test_exporter_orders_found_get_results_and_records_missing_ids(tmp_path: Path) -> None:
+    client = OutOfOrderGetClient(include_missing=True)
+
+    summary = FastmailExporter(client, page_size=4, download_workers=2).export(tmp_path)
+
+    assert summary.exported_messages == 3
+    assert summary.failed_messages == 1
+    rows = [json.loads(line) for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+    assert [row["id"] for row in rows] == ["a", "b", "c"]
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"id": "missing"' in errors
+    assert '"reason": "notFound"' in errors
+
+
 def test_exporter_resumes_valid_existing_message_without_download(tmp_path: Path) -> None:
     client = CountingClient(page_size=2)
     first = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
@@ -636,6 +660,32 @@ class DelayedManyMessagesClient(ManyMessagesClient):
         finally:
             with self.lock:
                 self.active_downloads -= 1
+
+
+class OutOfOrderGetClient(PagedClient):
+    def __init__(self, include_missing: bool = False) -> None:
+        super().__init__(page_size=4 if include_missing else 3)
+        self.include_missing = include_missing
+        self.messages = [
+            sample_test_email("a", "b-a", "t1", b"Message-ID: <a@example.com>\r\nSubject: A\r\n\r\nA\r\n"),
+            sample_test_email("b", "b-b", "t2", b"Message-ID: <b@example.com>\r\nSubject: B\r\n\r\nB\r\n"),
+            sample_test_email("c", "b-c", "t3", b"Message-ID: <c@example.com>\r\nSubject: C\r\n\r\nC\r\n"),
+        ]
+
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        del using
+        query_call_id = method_calls[0][2]
+        get_call_id = method_calls[1][2]
+        ids = ["a", "missing", "b", "c"] if self.include_missing else ["a", "b", "c"]
+        by_id = {message["id"]: message for message in self.messages}
+        get_list = [by_id[email_id] for email_id in ["c", "a", "b"]]
+        get_result = {"list": get_list}
+        if self.include_missing:
+            get_result["notFound"] = ["missing"]
+        return {
+            query_call_id: ("Email/query", {"ids": ids, "total": len(ids)}),
+            get_call_id: ("Email/get", get_result),
+        }
 
 
 class CountingDelayedManyMessagesClient(ManyMessagesClient):

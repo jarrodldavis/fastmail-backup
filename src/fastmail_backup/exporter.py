@@ -321,13 +321,15 @@ class FastmailExporter:
                 _query_name, query_result = responses[query_call_id]
                 _get_name, get_result = responses[get_call_id]
                 page_ids = query_result.get("ids", [])
+                emails_by_id = {email["id"]: email for email in get_result.get("list", [])}
+                ordered_emails = [emails_by_id[email_id] for email_id in page_ids if email_id in emails_by_id]
             except Exception as exc:  # noqa: BLE001
                 raise EmailPageFetchError(position=position, cause=exc) from exc
             if page_ids:
                 yield EmailGetResult(
                     position=position,
                     ids=page_ids,
-                    emails=get_result.get("list", []),
+                    emails=ordered_emails,
                     not_found=get_result.get("notFound", []),
                     count=len(page_ids),
                     total=query_result.get("total"),
