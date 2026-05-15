@@ -322,6 +322,7 @@ def test_exporter_uses_anchor_paging_when_mailbox_moves(tmp_path: Path) -> None:
     assert client.call_many_queries == [
         {"position": 0, "anchor": None, "anchorOffset": None},
         {"position": None, "anchor": "b", "anchorOffset": 1},
+        {"position": None, "anchor": "d", "anchorOffset": 1},
     ]
 
 
@@ -659,6 +660,7 @@ class PagedClient:
         query_call_id = method_calls[0][2]
         get_arguments = method_calls[1][1]
         get_call_id = method_calls[1][2]
+        assert query_arguments["sort"] == [{"property": "receivedAt", "isAscending": True}]
         self.call_many_queries.append(
             {
                 "position": query_arguments.get("position"),

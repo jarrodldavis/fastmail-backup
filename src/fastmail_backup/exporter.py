@@ -297,7 +297,7 @@ class FastmailExporter:
                 "collapseThreads": False,
                 "limit": self.effective_page_size(session),
                 "calculateTotal": True,
-                "sort": [{"property": "receivedAt", "isAscending": False}],
+                "sort": [{"property": "receivedAt", "isAscending": True}],
             }
             if anchor is None:
                 query_arguments["position"] = 0

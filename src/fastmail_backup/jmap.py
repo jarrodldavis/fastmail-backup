@@ -37,7 +37,7 @@ class FastmailJmapClient:
         self.token = token
         self.session_url = session_url
         self.max_retries = max_retries
-        self.http = http_client or httpx.Client(timeout=timeout)
+        self.http = http_client or httpx.Client(timeout=timeout, http2=True)
         self._session: JmapSession | None = None
 
     @property

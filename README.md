@@ -68,6 +68,8 @@ Exports resume by default: if a matching `.eml` and sidecar JSON already exist,
 the exporter skips that raw download while refreshing the sidecar and aggregate
 indexes from current JMAP metadata. Use `--no-resume` to force every message to
 download again.
+Messages are scanned oldest-first so new incoming mail is encountered at the
+end of a run rather than shifting the already-resumed historical pages.
 
 Raw message downloads run concurrently with a balanced default of 8 workers:
 
