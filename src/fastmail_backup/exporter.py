@@ -56,6 +56,12 @@ class EmailGetResult:
     total: int | None
 
 
+@dataclass
+class StopRequested:
+    requested: bool = False
+    signal_name: str | None = None
+
+
 class EmailPageFetchError(RuntimeError):
     def __init__(self, position: int, cause: Exception) -> None:
         self.position = position
@@ -89,8 +95,9 @@ class FastmailExporter:
         session = self.client.get_session()
         mailboxes = self.fetch_mailboxes(session)
         self.progress(f"Loaded {len(mailboxes)} mailboxes for {session.username}")
+        stop_requested = StopRequested()
         previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, raise_sigterm)
+        signal.signal(signal.SIGTERM, stop_request_handler(stop_requested))
 
         records: list[dict[str, Any]] = []
         thread_rows: dict[str, list[str]] = defaultdict(list)
@@ -101,6 +108,7 @@ class FastmailExporter:
         interrupt_signal: str | None = None
         try:
             for email_result in self.iter_email_pages(session):
+                raise_if_stop_requested(stop_requested)
                 latest_total = email_result.total
                 self.progress(
                     "Fetched page "
@@ -120,11 +128,10 @@ class FastmailExporter:
                         records.append(record)
                         if record.get("threadId"):
                             thread_rows[record["threadId"]].append(record["id"])
-                    except ExportInterrupted:
-                        raise
                     except Exception as exc:  # noqa: BLE001
                         errors.append({"stage": "download", "id": email.get("id"), "error": str(exc)})
                     attempted_messages += 1
+                    raise_if_stop_requested(stop_requested)
                     if attempted_messages % 100 == 0:
                         self.progress(
                             f"Exported {len(records)}/{format_total(latest_total)} messages, "
@@ -144,6 +151,7 @@ class FastmailExporter:
                             checkpoint=True,
                             attempted_messages=attempted_messages,
                         )
+                        raise_if_stop_requested(stop_requested)
         except EmailPageFetchError as exc:
             errors.append({"stage": "Email/query+Email/get", "position": exc.position, "error": str(exc.cause)})
         except ExportInterrupted as exc:
@@ -384,9 +392,18 @@ def noop_progress(message: str) -> None:
     del message
 
 
-def raise_sigterm(signum: int, frame: Any) -> None:
-    del signum, frame
-    raise ExportInterrupted("SIGTERM")
+def stop_request_handler(stop_requested: StopRequested) -> Callable[[int, Any], None]:
+    def handler(signum: int, frame: Any) -> None:
+        del signum, frame
+        stop_requested.requested = True
+        stop_requested.signal_name = "SIGTERM"
+
+    return handler
+
+
+def raise_if_stop_requested(stop_requested: StopRequested) -> None:
+    if stop_requested.requested:
+        raise ExportInterrupted(stop_requested.signal_name or "SIGTERM")
 
 
 def format_total(total: int | None) -> str:

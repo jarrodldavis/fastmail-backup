@@ -1,10 +1,10 @@
 import json
+import signal
 from pathlib import Path
 
 import pytest
 
 from fastmail_backup.exporter import (
-    ExportInterrupted,
     FastmailExporter,
     build_message_record,
 )
@@ -137,14 +137,15 @@ def test_exporter_records_interrupt_and_writes_partial_indexes(tmp_path: Path) -
 
 
 def test_exporter_records_sigterm_and_writes_partial_indexes(tmp_path: Path) -> None:
-    client = SigtermDownloadClient(page_size=2)
+    client = SigtermRequestingDownloadClient(page_size=2)
 
     summary = FastmailExporter(client, page_size=2).export(tmp_path)
 
     assert summary.interrupted is True
-    assert summary.exported_messages == 1
+    assert summary.exported_messages == 2
     assert summary.failed_messages == 1
-    assert len(list((tmp_path / "mail").rglob("*.eml"))) == 1
+    assert len(list((tmp_path / "mail").rglob("*.eml"))) == 2
+    assert client.download_count == 2
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["interrupted"] is True
     assert manifest["checkpoint"] is False
@@ -168,6 +169,25 @@ def test_exporter_checkpoints_indexes_before_final_write(tmp_path: Path) -> None
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["checkpoint"] is False
     assert manifest["attempted_messages"] == 1001
+
+
+def test_exporter_honors_sigterm_after_checkpoint_boundary(tmp_path: Path) -> None:
+    messages: list[str] = []
+    client = ManyMessagesClient(message_count=1001)
+    exporter = SigtermAfterCheckpointExporter(client, page_size=1000, progress=messages.append, checkpoint_interval=1000)
+
+    summary = exporter.export(tmp_path)
+
+    assert summary.interrupted is True
+    assert summary.exported_messages == 1000
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["checkpoint"] is False
+    assert manifest["interrupted"] is True
+    assert manifest["attempted_messages"] == 1000
+    json.loads((tmp_path / "manifest.json").read_text())
+    assert len((tmp_path / "messages.ndjson").read_text().splitlines()) == 1000
+    assert "Checkpointing indexes..." in messages
+    assert "Writing indexes..." in messages
 
 
 def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
@@ -368,7 +388,7 @@ class InterruptingDownloadClient(PagedClient):
         return super().download_blob(blob_id, media_type, name)
 
 
-class SigtermDownloadClient(PagedClient):
+class SigtermRequestingDownloadClient(PagedClient):
     def __init__(self, page_size: int) -> None:
         super().__init__(page_size)
         self.download_count = 0
@@ -376,7 +396,9 @@ class SigtermDownloadClient(PagedClient):
     def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
         self.download_count += 1
         if self.download_count == 2:
-            raise ExportInterrupted("SIGTERM")
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
         return super().download_blob(blob_id, media_type, name)
 
 
@@ -388,6 +410,15 @@ class RecordingExporter(FastmailExporter):
     def write_indexes(self, *args, **kwargs) -> None:
         self.checkpoint_writes.append(kwargs["checkpoint"])
         super().write_indexes(*args, **kwargs)
+
+
+class SigtermAfterCheckpointExporter(RecordingExporter):
+    def write_indexes(self, *args, **kwargs) -> None:
+        super().write_indexes(*args, **kwargs)
+        if kwargs["checkpoint"]:
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
 
 
 def sample_test_email(email_id: str, blob_id: str, thread_id: str, raw: bytes) -> dict:
