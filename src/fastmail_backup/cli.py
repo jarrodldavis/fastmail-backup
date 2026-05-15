@@ -6,7 +6,8 @@ from typing import Annotated
 import typer
 
 from .config import ExportConfig
-from .exporter import FastmailExporter, build_dry_run_export
+from .dry_run import build_dry_run_export
+from .exporter import FastmailExporter
 from .jmap import FastmailJmapClient
 
 app = typer.Typer(help="Export Fastmail mail through JMAP.")

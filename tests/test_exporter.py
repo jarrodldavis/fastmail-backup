@@ -5,8 +5,8 @@ import pytest
 from fastmail_backup.exporter import (
     FastmailExporter,
     build_message_record,
-    build_dry_run_export,
 )
+from fastmail_backup.dry_run import build_dry_run_export
 from fastmail_backup.jmap import JmapSession
 
 
