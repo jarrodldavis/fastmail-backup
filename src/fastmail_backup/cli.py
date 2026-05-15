@@ -1,7 +1,7 @@
 import os
 from getpass import getpass
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated
 
 import typer
 
@@ -50,15 +50,6 @@ def export(
             help="Email/get batch size.",
         ),
     ] = int(os.getenv("FASTMAIL_EXPORT_BATCH_SIZE", "50")),
-    token: Annotated[
-        Optional[str],
-        typer.Option(
-            "--token",
-            envvar="FASTMAIL_API_TOKEN",
-            help="Fastmail API token. Prefer FASTMAIL_API_TOKEN; prompted if omitted.",
-            hide_input=True,
-        ),
-    ] = None,
 ) -> None:
     """Export all Fastmail messages to .eml plus JSON metadata."""
     config = ExportConfig(output=output, page_size=page_size, batch_size=batch_size, dry_run=dry_run)
@@ -68,6 +59,7 @@ def export(
         typer.echo(f"Dry-run export complete: {summary.exported_messages} messages in {config.output}")
         return
 
+    token = os.environ.get("FASTMAIL_API_TOKEN")
     if not token:
         token = getpass("Fastmail API token: ")
     if not token:

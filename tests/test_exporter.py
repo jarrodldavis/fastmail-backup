@@ -65,6 +65,18 @@ def test_exporter_records_size_mismatch_as_error(tmp_path: Path) -> None:
     assert "downloaded 5 bytes" in (tmp_path / "errors.ndjson").read_text()
 
 
+def test_exporter_records_not_found_and_exports_partial_batch(tmp_path: Path) -> None:
+    client = PartialNotFoundClient()
+    summary = FastmailExporter(client, page_size=10, batch_size=10).export(tmp_path)
+
+    assert summary.exported_messages == 1
+    assert summary.failed_messages == 1
+    assert len(list((tmp_path / "mail").rglob("*.eml"))) == 1
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"id": "missing"' in errors
+    assert '"reason": "notFound"' in errors
+
+
 def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
     summary = build_dry_run_export(tmp_path)
     assert summary.exported_messages == 3
@@ -120,3 +132,47 @@ class MismatchClient:
     def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
         del blob_id, media_type, name
         return b"wrong"
+
+
+class PartialNotFoundClient:
+    def __init__(self) -> None:
+        self.session = JmapSession(
+            raw={"capabilities": {}},
+            api_url="https://example.invalid/api",
+            download_url="https://example.invalid/download/{accountId}/{blobId}/{name}?type={type}",
+            username="test@example.com",
+            account_id="account",
+        )
+        self.raw = b"Message-ID: <ok@example.com>\r\nSubject: OK\r\n\r\nBody\r\n"
+
+    def get_session(self) -> JmapSession:
+        return self.session
+
+    def call(self, method: str, arguments: dict, call_id: str = "0") -> dict:
+        del call_id
+        if method == "Mailbox/get":
+            return {"list": [{"id": "inbox", "name": "Inbox", "role": "inbox"}]}
+        if method == "Email/query":
+            return {"ids": ["ok", "missing"], "total": 2}
+        if method == "Email/get":
+            assert arguments["ids"] == ["ok", "missing"]
+            return {
+                "list": [
+                    {
+                        "id": "ok",
+                        "blobId": "b-ok",
+                        "threadId": "t1",
+                        "mailboxIds": {"inbox": True},
+                        "keywords": {},
+                        "size": len(self.raw),
+                        "receivedAt": "2025-01-01T00:00:00Z",
+                        "subject": "OK",
+                    }
+                ],
+                "notFound": ["missing"],
+            }
+        raise AssertionError(method)
+
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        del blob_id, media_type, name
+        return self.raw

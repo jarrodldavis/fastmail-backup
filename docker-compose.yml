@@ -1,9 +1,19 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      target: runtime
     env_file:
       - path: .env
         required: false
+    volumes:
+      - ./export:/export
+    working_dir: /app
+
+  test:
+    build:
+      context: .
+      target: dev
     volumes:
       - ./export:/export
     working_dir: /app

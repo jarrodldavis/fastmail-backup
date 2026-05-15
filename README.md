@@ -42,7 +42,7 @@ docker compose run --rm app export --dry-run --output /export
 ## Tests
 
 ```sh
-docker compose run --rm app pytest
+docker compose run --rm test pytest
 ```
 
 If you already have Python 3.12 available locally:

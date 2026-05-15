@@ -44,6 +44,12 @@ class ExportSummary:
     failed_messages: int
 
 
+@dataclass(frozen=True)
+class EmailGetResult:
+    emails: list[dict[str, Any]]
+    not_found: list[str]
+
+
 class FastmailExporter:
     def __init__(self, client: Any, page_size: int = 100, batch_size: int = 50) -> None:
         self.client = client
@@ -62,11 +68,17 @@ class FastmailExporter:
         errors: list[dict[str, Any]] = []
         for batch_ids in chunks(email_ids, self.batch_size):
             try:
-                emails = self.fetch_emails(session, batch_ids)
+                email_result = self.fetch_emails(session, batch_ids)
             except Exception as exc:  # noqa: BLE001 - keep export moving and record context.
                 errors.append({"stage": "Email/get", "ids": batch_ids, "error": str(exc)})
                 continue
-            for email in emails:
+
+            returned_ids = {email["id"] for email in email_result.emails}
+            missing_ids = sorted(set(batch_ids) - returned_ids - set(email_result.not_found))
+            for email_id in [*email_result.not_found, *missing_ids]:
+                errors.append({"stage": "Email/get", "id": email_id, "reason": "notFound"})
+
+            for email in email_result.emails:
                 try:
                     records.append(self.export_email(output_dir, session, mailboxes, email, started_at))
                 except Exception as exc:  # noqa: BLE001
@@ -105,13 +117,13 @@ class FastmailExporter:
                 break
         return ids
 
-    def fetch_emails(self, session: JmapSession, ids: list[str]) -> list[dict[str, Any]]:
+    def fetch_emails(self, session: JmapSession, ids: list[str]) -> EmailGetResult:
         result = self.client.call(
             "Email/get",
             {"accountId": session.account_id, "ids": ids, "properties": EMAIL_PROPERTIES},
             "emails",
         )
-        return result.get("list", [])
+        return EmailGetResult(emails=result.get("list", []), not_found=result.get("notFound", []))
 
     def export_email(
         self,
