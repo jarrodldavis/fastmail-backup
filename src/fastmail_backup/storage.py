@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
+MISSING_EMAIL_DATE = datetime(1970, 1, 1, tzinfo=UTC)
+
+
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -48,18 +51,18 @@ def safe_id(value: str) -> str:
 
 
 def message_basename(email: dict[str, Any], exported_at: datetime | None = None) -> str:
-    exported_at = exported_at or utc_now()
+    del exported_at
     stamp = parse_jmap_datetime(
         email.get("receivedAt") or email.get("sentAt"),
-        fallback=exported_at,
+        fallback=MISSING_EMAIL_DATE,
     ).strftime("%Y-%m-%dT%H%M%SZ")
     return f"{stamp}__{safe_id(email['id'])}__{safe_slug(email.get('subject'))}"
 
 
 def message_path(root: Path, email: dict[str, Any], exported_at: datetime | None = None) -> Path:
-    exported_at = exported_at or utc_now()
-    dt = parse_jmap_datetime(email.get("receivedAt") or email.get("sentAt"), fallback=exported_at)
-    return root / "mail" / f"{dt.year:04d}" / f"{dt.month:02d}" / f"{message_basename(email, exported_at)}.eml"
+    del exported_at
+    dt = parse_jmap_datetime(email.get("receivedAt") or email.get("sentAt"), fallback=MISSING_EMAIL_DATE)
+    return root / "mail" / f"{dt.year:04d}" / f"{dt.month:02d}" / f"{message_basename(email)}.eml"
 
 
 def sha256_bytes(data: bytes) -> str:

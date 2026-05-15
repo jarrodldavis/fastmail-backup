@@ -1,5 +1,7 @@
 import json
 import signal
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -94,12 +96,12 @@ def test_exporter_reports_progress_events(tmp_path: Path) -> None:
     summary = FastmailExporter(client, page_size=100, progress=messages.append).export(tmp_path)
 
     assert summary.exported_messages == 100
-    assert messages == [
+    assert messages[0:2] == [
         "Loaded 1 mailboxes for test@example.com",
         "Fetched page position=0 count=100 total=100",
-        "Exported 100/100 messages, 0 failures",
-        "Writing indexes...",
     ]
+    assert messages[2].startswith("Exported 100/100 messages, 100 downloaded, 0 skipped, 0 failures, ")
+    assert messages[3] == "Writing indexes..."
 
 
 def test_exporter_records_page_fetch_error_and_writes_partial_indexes(tmp_path: Path) -> None:
@@ -120,7 +122,7 @@ def test_exporter_records_page_fetch_error_and_writes_partial_indexes(tmp_path: 
 def test_exporter_records_interrupt_and_writes_partial_indexes(tmp_path: Path) -> None:
     client = InterruptingDownloadClient(page_size=2)
 
-    summary = FastmailExporter(client, page_size=2).export(tmp_path)
+    summary = FastmailExporter(client, page_size=2, download_workers=1).export(tmp_path)
 
     assert summary.interrupted is True
     assert summary.exported_messages == 1
@@ -135,6 +137,20 @@ def test_exporter_records_interrupt_and_writes_partial_indexes(tmp_path: Path) -
     assert '"failed_messages": 1' in errors
     assert '"exported_messages": 1' in errors
     assert '"interrupted": true' in (tmp_path / "manifest.json").read_text()
+
+
+def test_exporter_drains_in_flight_downloads_after_keyboard_interrupt(tmp_path: Path) -> None:
+    client = SlowOkInterruptingDownloadClient(page_size=2)
+
+    summary = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+
+    assert summary.interrupted is True
+    assert summary.exported_messages == 1
+    rows = [json.loads(line) for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+    assert [row["id"] for row in rows] == ["a"]
+    assert len(list((tmp_path / "mail").rglob("*.eml"))) == 1
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"signal": "SIGINT"' in errors
 
 
 def test_exporter_records_sigterm_and_writes_partial_indexes(tmp_path: Path) -> None:
@@ -170,6 +186,10 @@ def test_exporter_checkpoints_indexes_before_final_write(tmp_path: Path) -> None
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["checkpoint"] is False
     assert manifest["attempted_messages"] == 1001
+    assert manifest["skipped_messages"] == 0
+    assert manifest["download_workers"] == 8
+    assert manifest["elapsed_seconds"] >= 0
+    assert manifest["messages_per_second"] >= 0
 
 
 def test_exporter_honors_sigterm_after_checkpoint_boundary(tmp_path: Path) -> None:
@@ -209,6 +229,90 @@ def test_exporter_honors_sigterm_before_next_page_fetch(tmp_path: Path) -> None:
     with pytest.raises(ExportInterrupted):
         next(pages)
     assert client.call_many_positions == [0]
+
+
+def test_exporter_downloads_page_concurrently_and_keeps_index_order(tmp_path: Path) -> None:
+    client = DelayedManyMessagesClient(message_count=8)
+
+    summary = FastmailExporter(client, page_size=8, download_workers=4).export(tmp_path)
+
+    assert summary.exported_messages == 8
+    assert client.max_active_downloads > 1
+    rows = [json.loads(line) for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+    assert [row["id"] for row in rows] == [f"e{index}" for index in range(8)]
+
+
+def test_exporter_resumes_valid_existing_message_without_download(tmp_path: Path) -> None:
+    client = CountingClient(page_size=2)
+    first = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+    assert first.exported_messages == 2
+    assert client.download_count == 2
+
+    client.download_count = 0
+    second = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+
+    assert second.exported_messages == 2
+    assert second.skipped_messages == 2
+    assert client.download_count == 0
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["skipped_messages"] == 2
+
+
+def test_exporter_refreshes_metadata_when_resuming_existing_message(tmp_path: Path) -> None:
+    client = CountingClient(page_size=2)
+    FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+
+    client.messages[0]["keywords"] = {"$flagged": True}
+    client.download_count = 0
+    summary = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+
+    assert summary.skipped_messages == 2
+    assert client.download_count == 0
+    rows = [json.loads(line) for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+    refreshed = next(row for row in rows if row["id"] == "a")
+    assert refreshed["keywords"] == {"$flagged": True}
+    assert refreshed["pin"] == {"is_pinned": True}
+    sidecar = Path(refreshed["export"]["sidecar_path"])
+    assert json.loads(sidecar.read_text())["pin"] == {"is_pinned": True}
+
+
+def test_exporter_resumes_undated_message_at_epoch_path(tmp_path: Path) -> None:
+    client = CountingClient(page_size=2)
+    for message in client.messages:
+        message.pop("receivedAt", None)
+        message.pop("sentAt", None)
+
+    FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+    eml_paths = sorted((tmp_path / "mail").rglob("*.eml"))
+    assert len(eml_paths) == 2
+    assert all("/mail/1970/01/" in str(path) for path in eml_paths)
+    assert any(path.name.startswith("1970-01-01T000000Z__a__") for path in eml_paths)
+
+    client.download_count = 0
+    summary = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+
+    assert summary.skipped_messages == 2
+    assert client.download_count == 0
+    assert sorted((tmp_path / "mail").rglob("*.eml")) == eml_paths
+
+
+def test_exporter_redownloads_stale_sidecar_and_no_resume_always_downloads(tmp_path: Path) -> None:
+    client = CountingClient(page_size=2)
+    FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+    sidecar = next((tmp_path / "mail").rglob("*__a__*.json"))
+    data = json.loads(sidecar.read_text())
+    data["blobId"] = "stale"
+    sidecar.write_text(json.dumps(data), encoding="utf-8")
+
+    client.download_count = 0
+    stale = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+    assert stale.skipped_messages == 1
+    assert client.download_count == 1
+
+    client.download_count = 0
+    forced = FastmailExporter(client, page_size=2, download_workers=2, resume=False).export(tmp_path)
+    assert forced.skipped_messages == 0
+    assert client.download_count == 2
 
 
 def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
@@ -397,6 +501,38 @@ class ManyMessagesClient(PagedClient):
         ]
 
 
+class CountingClient(PagedClient):
+    def __init__(self, page_size: int) -> None:
+        super().__init__(page_size)
+        self.download_count = 0
+        self.download_lock = threading.Lock()
+
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        with self.download_lock:
+            self.download_count += 1
+        return super().download_blob(blob_id, media_type, name)
+
+
+class DelayedManyMessagesClient(ManyMessagesClient):
+    def __init__(self, message_count: int) -> None:
+        super().__init__(message_count)
+        self.active_downloads = 0
+        self.max_active_downloads = 0
+        self.lock = threading.Lock()
+
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        with self.lock:
+            self.active_downloads += 1
+            self.max_active_downloads = max(self.max_active_downloads, self.active_downloads)
+        try:
+            index = int(blob_id.removeprefix("b-"))
+            time.sleep(0.004 * (8 - (index % 8)))
+            return super().download_blob(blob_id, media_type, name)
+        finally:
+            with self.lock:
+                self.active_downloads -= 1
+
+
 class InterruptingDownloadClient(PagedClient):
     def __init__(self, page_size: int) -> None:
         super().__init__(page_size)
@@ -407,6 +543,16 @@ class InterruptingDownloadClient(PagedClient):
         if self.download_count == 2:
             raise KeyboardInterrupt
         return super().download_blob(blob_id, media_type, name)
+
+
+class SlowOkInterruptingDownloadClient(PagedClient):
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        if blob_id == "b-a":
+            time.sleep(0.03)
+            return super().download_blob(blob_id, media_type, name)
+        if blob_id == "b-b":
+            raise KeyboardInterrupt
+        raise AssertionError(blob_id)
 
 
 class SigtermRequestingDownloadClient(PagedClient):

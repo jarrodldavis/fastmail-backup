@@ -26,6 +26,13 @@ def test_message_path_uses_id_to_avoid_missing_date_subject_collisions(tmp_path:
     second = {"id": "two", "subject": "Same"}
 
     assert message_path(tmp_path, first) != message_path(tmp_path, second)
+    assert message_path(tmp_path, first) == tmp_path / "mail" / "1970" / "01" / "1970-01-01T000000Z__one__same.eml"
+
+
+def test_message_path_uses_epoch_for_invalid_dates(tmp_path: Path) -> None:
+    email = {"id": "bad-date", "receivedAt": "not-a-date", "subject": "Broken date"}
+
+    assert message_path(tmp_path, email) == tmp_path / "mail" / "1970" / "01" / "1970-01-01T000000Z__bad-date__broken-date.eml"
 
 
 def test_write_json_replaces_destination_atomically(tmp_path: Path) -> None:

@@ -64,6 +64,21 @@ progress output while keeping the final completion summary:
 docker compose run --rm app export --quiet --output /export
 ```
 
+Exports resume by default: if a matching `.eml` and sidecar JSON already exist,
+the exporter skips that raw download while refreshing the sidecar and aggregate
+indexes from current JMAP metadata. Use `--no-resume` to force every message to
+download again.
+
+Raw message downloads run concurrently with a balanced default of 8 workers:
+
+```sh
+docker compose run --rm app export --download-workers 8 --page-size 500 --output /export
+```
+
+The page size is capped automatically when the JMAP session advertises a lower
+`maxObjectsInGet` limit. Checkpoints are written every 1000 attempted messages
+by default; use `--checkpoint-interval 0` to disable periodic checkpoints.
+
 ## Dry Run
 
 Dry-run writes a complete sample export without contacting Fastmail or requiring

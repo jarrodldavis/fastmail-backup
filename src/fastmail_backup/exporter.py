@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import signal
+import time
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -43,6 +46,9 @@ class ExportSummary:
     output_dir: Path
     exported_messages: int
     failed_messages: int
+    skipped_messages: int = 0
+    elapsed_seconds: float = 0.0
+    messages_per_second: float = 0.0
     interrupted: bool = False
 
 
@@ -54,6 +60,15 @@ class EmailGetResult:
     not_found: list[str]
     count: int
     total: int | None
+
+
+@dataclass(frozen=True)
+class MessageExportResult:
+    index: int
+    email_id: str
+    record: dict[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    skipped: bool = False
 
 
 @dataclass
@@ -75,21 +90,33 @@ class ExportInterrupted(RuntimeError):
         super().__init__(signal_name)
 
 
+class PageExportInterrupted(RuntimeError):
+    def __init__(self, signal_name: str, results: list[MessageExportResult]) -> None:
+        self.signal_name = signal_name
+        self.results = results
+        super().__init__(signal_name)
+
+
 class FastmailExporter:
     def __init__(
         self,
         client: Any,
-        page_size: int = 100,
+        page_size: int = 500,
         progress: Callable[[str], None] | None = None,
+        download_workers: int = 8,
+        resume: bool = True,
         checkpoint_interval: int = 1000,
     ) -> None:
         self.client = client
         self.page_size = page_size
         self.progress = progress or noop_progress
+        self.download_workers = max(1, download_workers)
+        self.resume = resume
         self.checkpoint_interval = checkpoint_interval
 
     def export(self, output_dir: Path) -> ExportSummary:
         started_at = utc_now()
+        started_monotonic = time.monotonic()
         output_dir.mkdir(parents=True, exist_ok=True)
 
         session = self.client.get_session()
@@ -103,6 +130,7 @@ class FastmailExporter:
         thread_rows: dict[str, list[str]] = defaultdict(list)
         errors: list[dict[str, Any]] = []
         attempted_messages = 0
+        skipped_messages = 0
         latest_total: int | None = None
         interrupted = False
         interrupt_signal: str | None = None
@@ -125,20 +153,39 @@ class FastmailExporter:
                 for email_id in [*email_result.not_found, *missing_ids]:
                     errors.append({"stage": "Email/get", "id": email_id, "reason": "notFound"})
 
-                for email in email_result.emails:
-                    try:
-                        record = self.export_email(output_dir, session, mailboxes, email, started_at)
-                        records.append(record)
-                        if record.get("threadId"):
-                            thread_rows[record["threadId"]].append(record["id"])
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append({"stage": "download", "id": email.get("id"), "error": str(exc)})
+                try:
+                    page_results = self.export_email_page(
+                        output_dir=output_dir,
+                        session=session,
+                        mailboxes=mailboxes,
+                        emails=email_result.emails,
+                        exported_at=started_at,
+                        stop_requested=stop_requested,
+                    )
+                    page_interrupt_signal = None
+                except PageExportInterrupted as exc:
+                    page_results = exc.results
+                    page_interrupt_signal = exc.signal_name
+                for result in page_results:
+                    if result.error is not None:
+                        errors.append(result.error)
+                    elif result.record is not None:
+                        records.append(result.record)
+                        if result.record.get("threadId"):
+                            thread_rows[result.record["threadId"]].append(result.record["id"])
+                        if result.skipped:
+                            skipped_messages += 1
                     attempted_messages += 1
-                    raise_if_stop_requested(stop_requested)
                     if attempted_messages % 100 == 0:
                         self.progress(
-                            f"Exported {len(records)}/{format_total(latest_total)} messages, "
-                            f"{len(errors)} failures"
+                            format_export_progress(
+                                records=len(records),
+                                total=latest_total,
+                                attempted=attempted_messages,
+                                skipped=skipped_messages,
+                                failures=len(errors),
+                                elapsed_seconds=time.monotonic() - started_monotonic,
+                            )
                         )
                     if self.should_checkpoint(attempted_messages):
                         self.progress("Checkpointing indexes...")
@@ -153,8 +200,13 @@ class FastmailExporter:
                             interrupted=False,
                             checkpoint=True,
                             attempted_messages=attempted_messages,
+                            skipped_messages=skipped_messages,
+                            elapsed_seconds=time.monotonic() - started_monotonic,
                         )
                         raise_if_stop_requested(stop_requested)
+                if page_interrupt_signal is not None:
+                    raise ExportInterrupted(page_interrupt_signal)
+                raise_if_stop_requested(stop_requested)
         except EmailPageFetchError as exc:
             errors.append({"stage": "Email/query+Email/get", "position": exc.position, "error": str(exc.cause)})
         except ExportInterrupted as exc:
@@ -174,6 +226,7 @@ class FastmailExporter:
                     "exported_messages": len(records),
                     "failed_messages": len(errors) + 1,
                     "attempted_messages": attempted_messages,
+                    "skipped_messages": skipped_messages,
                 }
             )
 
@@ -189,11 +242,17 @@ class FastmailExporter:
             interrupted=interrupted,
             checkpoint=False,
             attempted_messages=attempted_messages,
+            skipped_messages=skipped_messages,
+            elapsed_seconds=time.monotonic() - started_monotonic,
         )
+        elapsed_seconds = time.monotonic() - started_monotonic
         return ExportSummary(
             output_dir=output_dir,
             exported_messages=len(records),
             failed_messages=len(errors),
+            skipped_messages=skipped_messages,
+            elapsed_seconds=elapsed_seconds,
+            messages_per_second=messages_per_second(attempted_messages, elapsed_seconds),
             interrupted=interrupted,
         )
 
@@ -220,7 +279,7 @@ class FastmailExporter:
                         "accountId": session.account_id,
                         "collapseThreads": False,
                         "position": position,
-                        "limit": self.page_size,
+                        "limit": self.effective_page_size(session),
                         "calculateTotal": True,
                         "sort": [{"property": "receivedAt", "isAscending": False}],
                     },
@@ -258,6 +317,165 @@ class FastmailExporter:
             total = query_result.get("total")
             if not page_ids or (total is not None and position >= total):
                 break
+
+    def effective_page_size(self, session: JmapSession) -> int:
+        max_objects = (
+            session.raw.get("capabilities", {})
+            .get("urn:ietf:params:jmap:core", {})
+            .get("maxObjectsInGet")
+        )
+        if isinstance(max_objects, int) and max_objects > 0:
+            return min(self.page_size, max_objects)
+        return self.page_size
+
+    def export_email_page(
+        self,
+        output_dir: Path,
+        session: JmapSession,
+        mailboxes: dict[str, dict[str, Any]],
+        emails: list[dict[str, Any]],
+        exported_at: datetime,
+        stop_requested: StopRequested,
+    ) -> list[MessageExportResult]:
+        results: list[MessageExportResult] = []
+        email_iter = iter(enumerate(emails))
+        pending: dict[Future[MessageExportResult], None] = {}
+
+        def submit_next(executor: ThreadPoolExecutor) -> bool:
+            if stop_requested.requested:
+                return False
+            try:
+                index, email = next(email_iter)
+            except StopIteration:
+                return False
+            pending[
+                executor.submit(
+                    self.export_email_result,
+                    output_dir,
+                    session,
+                    mailboxes,
+                    email,
+                    exported_at,
+                    index,
+                )
+            ] = None
+            return True
+
+        with ThreadPoolExecutor(max_workers=self.download_workers) as executor:
+            for _ in range(min(self.download_workers, len(emails))):
+                if not submit_next(executor):
+                    break
+
+            interrupt_signal = None
+            interrupt_cause: BaseException | None = None
+            while pending:
+                done, _not_done = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    pending.pop(future)
+                    try:
+                        results.append(future.result())
+                    except KeyboardInterrupt as exc:
+                        interrupt_signal = "SIGINT"
+                        interrupt_cause = exc
+                        stop_requested.requested = True
+                        stop_requested.signal_name = "SIGINT"
+                    if interrupt_signal is None:
+                        submit_next(executor)
+
+            if interrupt_signal is not None:
+                raise PageExportInterrupted(interrupt_signal, sorted(results, key=lambda result: result.index)) from interrupt_cause
+
+        return sorted(results, key=lambda result: result.index)
+
+    def export_email_result(
+        self,
+        output_dir: Path,
+        session: JmapSession,
+        mailboxes: dict[str, dict[str, Any]],
+        email: dict[str, Any],
+        exported_at: datetime,
+        index: int,
+    ) -> MessageExportResult:
+        try:
+            if self.resume:
+                record = self.load_existing_record(output_dir, email, exported_at)
+                if record is not None:
+                    refreshed = self.refresh_existing_record(email, mailboxes, record, exported_at)
+                    write_json(Path(refreshed["export"]["sidecar_path"]), refreshed)
+                    return MessageExportResult(index=index, email_id=email["id"], record=refreshed, skipped=True)
+            record = self.export_email(output_dir, session, mailboxes, email, exported_at)
+            return MessageExportResult(index=index, email_id=email["id"], record=record)
+        except Exception as exc:  # noqa: BLE001
+            return MessageExportResult(
+                index=index,
+                email_id=email.get("id", ""),
+                error={"stage": "download", "id": email.get("id"), "error": str(exc)},
+            )
+
+    def load_existing_record(
+        self,
+        output_dir: Path,
+        email: dict[str, Any],
+        exported_at: datetime,
+    ) -> dict[str, Any] | None:
+        eml_path = message_path(output_dir, email, exported_at)
+        sidecar_path = eml_path.with_suffix(".json")
+        if not eml_path.exists() or not sidecar_path.exists():
+            return None
+        try:
+            record = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+        expected_size = email.get("size")
+        export_meta = record.get("export") or {}
+        if record.get("id") != email.get("id"):
+            return None
+        if record.get("blobId") != email.get("blobId"):
+            return None
+        if expected_size is not None and export_meta.get("size") != expected_size:
+            return None
+        if expected_size is not None and eml_path.stat().st_size != expected_size:
+            return None
+        record["export"] = {
+            **export_meta,
+            "eml_path": str(eml_path),
+            "sidecar_path": str(sidecar_path),
+        }
+        return record
+
+    def refresh_existing_record(
+        self,
+        email: dict[str, Any],
+        mailboxes: dict[str, dict[str, Any]],
+        existing_record: dict[str, Any],
+        exported_at: datetime,
+    ) -> dict[str, Any]:
+        export_meta = existing_record.get("export") or {}
+        eml_path = Path(export_meta.get("eml_path") or message_path(Path("."), email, exported_at))
+        sidecar_path = Path(export_meta.get("sidecar_path") or eml_path.with_suffix(".json"))
+        refreshed = build_message_record(
+            email=email,
+            mailboxes=mailboxes,
+            eml_path=eml_path,
+            sidecar_path=sidecar_path,
+            raw=b"",
+            exported_at=exported_at,
+        )
+        size = export_meta.get("size")
+        if size is None:
+            size = eml_path.stat().st_size
+        sha256 = export_meta.get("sha256")
+        if sha256 is None:
+            sha256 = sha256_bytes(eml_path.read_bytes())
+        refreshed["export"] = {
+            "eml_path": str(eml_path),
+            "sidecar_path": str(sidecar_path),
+            "size": size,
+            "sha256": sha256,
+            "exported_at": export_meta.get("exported_at") or exported_at.isoformat().replace("+00:00", "Z"),
+        }
+        return refreshed
 
     def fetch_emails(self, session: JmapSession, ids: list[str]) -> EmailGetResult:
         result = self.client.call(
@@ -314,6 +532,8 @@ class FastmailExporter:
         interrupted: bool = False,
         checkpoint: bool = False,
         attempted_messages: int = 0,
+        skipped_messages: int = 0,
+        elapsed_seconds: float = 0.0,
     ) -> None:
         finished_at = utc_now()
         manifest = {
@@ -325,9 +545,13 @@ class FastmailExporter:
             "capabilities": session.raw.get("capabilities", {}),
             "total_messages": len(records),
             "failed_messages": len(errors),
+            "skipped_messages": skipped_messages,
             "interrupted": interrupted,
             "checkpoint": checkpoint,
             "attempted_messages": attempted_messages,
+            "download_workers": self.download_workers,
+            "elapsed_seconds": round(elapsed_seconds, 3),
+            "messages_per_second": round(messages_per_second(attempted_messages, elapsed_seconds), 3),
         }
         write_json(output_dir / "manifest.json", manifest)
         write_json(output_dir / "mailboxes.json", mailboxes)
@@ -417,6 +641,44 @@ def raise_if_stop_requested(stop_requested: StopRequested) -> None:
 
 def format_total(total: int | None) -> str:
     return str(total) if total is not None else "?"
+
+
+def messages_per_second(attempted_messages: int, elapsed_seconds: float) -> float:
+    if elapsed_seconds <= 0:
+        return 0.0
+    return attempted_messages / elapsed_seconds
+
+
+def format_export_progress(
+    records: int,
+    total: int | None,
+    attempted: int,
+    skipped: int,
+    failures: int,
+    elapsed_seconds: float,
+) -> str:
+    rate = messages_per_second(attempted, elapsed_seconds)
+    eta = "?"
+    if total is not None and rate > 0:
+        remaining = max(total - attempted, 0)
+        eta = format_duration(remaining / rate)
+    downloaded = max(records - skipped, 0)
+    return (
+        f"Exported {records}/{format_total(total)} messages, "
+        f"{downloaded} downloaded, {skipped} skipped, {failures} failures, "
+        f"{rate:.2f} msg/s, elapsed {format_duration(elapsed_seconds)}, eta {eta}"
+    )
+
+
+def format_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
 
 
 def has_named_mailbox(
