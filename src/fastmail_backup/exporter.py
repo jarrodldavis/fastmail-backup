@@ -51,6 +51,13 @@ class EmailGetResult:
     not_found: list[str]
 
 
+class EmailPageFetchError(RuntimeError):
+    def __init__(self, position: int, cause: Exception) -> None:
+        self.position = position
+        self.cause = cause
+        super().__init__(str(cause))
+
+
 class FastmailExporter:
     def __init__(self, client: Any, page_size: int = 100, batch_size: int = 50) -> None:
         self.client = client
@@ -67,9 +74,9 @@ class FastmailExporter:
         records: list[dict[str, Any]] = []
         thread_rows: dict[str, list[str]] = defaultdict(list)
         errors: list[dict[str, Any]] = []
-        for email_result in self.iter_email_pages(session):
-            batch_ids = email_result.ids
-            try:
+        try:
+            for email_result in self.iter_email_pages(session):
+                batch_ids = email_result.ids
                 returned_ids = {email["id"] for email in email_result.emails}
                 missing_ids = sorted(set(batch_ids) - returned_ids - set(email_result.not_found))
                 for email_id in [*email_result.not_found, *missing_ids]:
@@ -83,9 +90,8 @@ class FastmailExporter:
                             thread_rows[record["threadId"]].append(record["id"])
                     except Exception as exc:  # noqa: BLE001
                         errors.append({"stage": "download", "id": email.get("id"), "error": str(exc)})
-            except Exception as exc:  # noqa: BLE001 - keep export moving and record context.
-                errors.append({"stage": "Email/query+Email/get", "ids": batch_ids, "error": str(exc)})
-                continue
+        except EmailPageFetchError as exc:
+            errors.append({"stage": "Email/query+Email/get", "position": exc.position, "error": str(exc.cause)})
 
         self.write_indexes(output_dir, session, mailboxes, records, thread_rows, errors, started_at)
         return ExportSummary(output_dir=output_dir, exported_messages=len(records), failed_messages=len(errors))
@@ -99,34 +105,36 @@ class FastmailExporter:
         while True:
             query_call_id = f"query-{position}"
             get_call_id = f"emails-{position}"
-            responses = self.client.call_many(
+            method_calls = [
                 [
-                    [
-                        "Email/query",
-                        {
-                            "accountId": session.account_id,
-                            "collapseThreads": False,
-                            "position": position,
-                            "limit": self.page_size,
-                            "calculateTotal": True,
-                            "sort": [{"property": "receivedAt", "isAscending": False}],
-                        },
-                        query_call_id,
-                    ],
-                    [
-                        "Email/get",
-                        {
-                            "accountId": session.account_id,
-                            "#ids": {"resultOf": query_call_id, "name": "Email/query", "path": "/ids"},
-                            "properties": EMAIL_PROPERTIES,
-                        },
-                        get_call_id,
-                    ],
-                ]
-            )
-            _query_name, query_result = responses[query_call_id]
-            _get_name, get_result = responses[get_call_id]
-            page_ids = query_result.get("ids", [])
+                    "Email/query",
+                    {
+                        "accountId": session.account_id,
+                        "collapseThreads": False,
+                        "position": position,
+                        "limit": self.page_size,
+                        "calculateTotal": True,
+                        "sort": [{"property": "receivedAt", "isAscending": False}],
+                    },
+                    query_call_id,
+                ],
+                [
+                    "Email/get",
+                    {
+                        "accountId": session.account_id,
+                        "#ids": {"resultOf": query_call_id, "name": "Email/query", "path": "/ids"},
+                        "properties": EMAIL_PROPERTIES,
+                    },
+                    get_call_id,
+                ],
+            ]
+            try:
+                responses = self.client.call_many(method_calls)
+                _query_name, query_result = responses[query_call_id]
+                _get_name, get_result = responses[get_call_id]
+                page_ids = query_result.get("ids", [])
+            except Exception as exc:  # noqa: BLE001
+                raise EmailPageFetchError(position=position, cause=exc) from exc
             if page_ids:
                 yield EmailGetResult(
                     ids=page_ids,
@@ -274,4 +282,3 @@ def has_named_mailbox(
         if name in normalized_names or role in normalized_names:
             return True
     return False
-

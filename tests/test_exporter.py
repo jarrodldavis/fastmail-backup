@@ -84,6 +84,21 @@ def test_exporter_uses_combined_query_get_pages(tmp_path: Path) -> None:
     assert len(list((tmp_path / "mail").rglob("*.eml"))) == 2
 
 
+def test_exporter_records_page_fetch_error_and_writes_partial_indexes(tmp_path: Path) -> None:
+    client = FailingSecondPageClient(page_size=1)
+    summary = FastmailExporter(client, page_size=1, batch_size=10).export(tmp_path)
+
+    assert summary.exported_messages == 1
+    assert summary.failed_messages == 1
+    assert (tmp_path / "manifest.json").exists()
+    assert (tmp_path / "messages.ndjson").exists()
+    assert (tmp_path / "threads.ndjson").exists()
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"stage": "Email/query+Email/get"' in errors
+    assert '"position": 1' in errors
+    assert "page exploded" in errors
+
+
 def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
     summary = build_dry_run_export(tmp_path)
     assert summary.exported_messages == 3
@@ -246,6 +261,14 @@ class PagedClient:
     def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
         del media_type, name
         return next(message["_raw"] for message in self.messages if message["blobId"] == blob_id)
+
+
+class FailingSecondPageClient(PagedClient):
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        position = method_calls[0][1]["position"]
+        if position == 1:
+            raise RuntimeError("page exploded")
+        return super().call_many(method_calls, using)
 
 
 def sample_test_email(email_id: str, blob_id: str, thread_id: str, raw: bytes) -> dict:
