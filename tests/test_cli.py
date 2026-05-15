@@ -188,3 +188,51 @@ def test_export_cli_passes_performance_options(monkeypatch, tmp_path) -> None:
     assert seen["download_workers"] == 4
     assert seen["checkpoint_interval"] == 777
     assert seen["resume"] is False
+
+
+def test_export_cli_exits_nonzero_when_export_has_failures(monkeypatch, tmp_path) -> None:
+    class FakeClient:
+        def __init__(self, token: str) -> None:
+            del token
+
+    class FakeExporter:
+        def __init__(self, client, **kwargs) -> None:
+            del client, kwargs
+
+        def export(self, output):
+            from fastmail_backup.exporter import ExportSummary
+
+            return ExportSummary(output_dir=output, exported_messages=1, failed_messages=1)
+
+    monkeypatch.setattr("fastmail_backup.cli.FastmailJmapClient", FakeClient)
+    monkeypatch.setattr("fastmail_backup.cli.FastmailExporter", FakeExporter)
+    monkeypatch.setenv("FASTMAIL_API_TOKEN", "env-secret")
+
+    result = CliRunner().invoke(app, ["export", "--output", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "1 failures" in result.output
+
+
+def test_export_cli_exits_nonzero_when_export_is_interrupted(monkeypatch, tmp_path) -> None:
+    class FakeClient:
+        def __init__(self, token: str) -> None:
+            del token
+
+    class FakeExporter:
+        def __init__(self, client, **kwargs) -> None:
+            del client, kwargs
+
+        def export(self, output):
+            from fastmail_backup.exporter import ExportSummary
+
+            return ExportSummary(output_dir=output, exported_messages=1, failed_messages=0, interrupted=True)
+
+    monkeypatch.setattr("fastmail_backup.cli.FastmailJmapClient", FakeClient)
+    monkeypatch.setattr("fastmail_backup.cli.FastmailExporter", FakeExporter)
+    monkeypatch.setenv("FASTMAIL_API_TOKEN", "env-secret")
+
+    result = CliRunner().invoke(app, ["export", "--output", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "Export interrupted" in result.output

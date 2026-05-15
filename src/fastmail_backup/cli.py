@@ -118,6 +118,8 @@ def export(
         f"{summary.messages_per_second:.2f} msg/s, "
         f"{summary.output_dir}"
     )
+    if summary.failed_messages > 0 or summary.interrupted:
+        raise typer.Exit(1)
 
 
 def resolve_api_token() -> str | None:

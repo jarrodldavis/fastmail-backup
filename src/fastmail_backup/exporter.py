@@ -209,6 +209,8 @@ class FastmailExporter:
                 raise_if_stop_requested(stop_requested)
         except EmailPageFetchError as exc:
             errors.append({"stage": "Email/query+Email/get", "position": exc.position, "error": str(exc.cause)})
+            interrupted = True
+            interrupt_signal = "page-fetch-error"
         except ExportInterrupted as exc:
             interrupted = True
             interrupt_signal = exc.signal_name
@@ -455,6 +457,9 @@ class FastmailExporter:
         if expected_size is not None and export_meta.get("size") != expected_size:
             return None
         if expected_size is not None and eml_path.stat().st_size != expected_size:
+            return None
+        expected_sha256 = export_meta.get("sha256")
+        if expected_sha256 is not None and sha256_bytes(eml_path.read_bytes()) != expected_sha256:
             return None
         record["export"] = {
             **export_meta,

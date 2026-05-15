@@ -109,13 +109,17 @@ def test_exporter_records_page_fetch_error_and_writes_partial_indexes(tmp_path: 
     summary = FastmailExporter(client, page_size=1).export(tmp_path)
 
     assert summary.exported_messages == 1
-    assert summary.failed_messages == 1
+    assert summary.failed_messages == 2
+    assert summary.interrupted is True
     assert (tmp_path / "manifest.json").exists()
     assert (tmp_path / "messages.ndjson").exists()
     assert (tmp_path / "threads.ndjson").exists()
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["interrupted"] is True
     errors = (tmp_path / "errors.ndjson").read_text()
     assert '"stage": "Email/query+Email/get"' in errors
     assert '"position": 1' in errors
+    assert '"signal": "page-fetch-error"' in errors
     assert "page exploded" in errors
 
 
@@ -328,6 +332,36 @@ def test_exporter_redownloads_stale_sidecar_and_no_resume_always_downloads(tmp_p
     forced = FastmailExporter(client, page_size=2, download_workers=2, resume=False).export(tmp_path)
     assert forced.skipped_messages == 0
     assert client.download_count == 2
+
+
+def test_exporter_redownloads_same_size_corrupt_eml_when_sidecar_has_sha256(tmp_path: Path) -> None:
+    client = CountingClient(page_size=2)
+    FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+    path = next((tmp_path / "mail").rglob("*__a__*.eml"))
+    original = path.read_bytes()
+    path.write_bytes(b"X" * len(original))
+
+    client.download_count = 0
+    summary = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+
+    assert summary.skipped_messages == 1
+    assert client.download_count == 1
+    assert path.read_bytes() == original
+
+
+def test_exporter_resumes_same_size_eml_when_sidecar_has_no_sha256(tmp_path: Path) -> None:
+    client = CountingClient(page_size=2)
+    FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+    sidecar = next((tmp_path / "mail").rglob("*__a__*.json"))
+    data = json.loads(sidecar.read_text())
+    data["export"].pop("sha256")
+    sidecar.write_text(json.dumps(data), encoding="utf-8")
+    client.download_count = 0
+
+    summary = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+
+    assert summary.skipped_messages == 2
+    assert client.download_count == 0
 
 
 def test_exporter_no_resume_preserves_existing_eml_when_atomic_replace_fails(monkeypatch, tmp_path: Path) -> None:
