@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from string import Template
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+CORE_CAPABILITY = "urn:ietf:params:jmap:core"
+MAIL_CAPABILITY = "urn:ietf:params:jmap:mail"
+SESSION_URL = "https://api.fastmail.com/jmap/session"
+
+
+class JmapError(RuntimeError):
+    """Raised when Fastmail returns an invalid or failing JMAP response."""
+
+
+@dataclass(frozen=True)
+class JmapSession:
+    raw: dict[str, Any]
+    api_url: str
+    download_url: str
+    username: str
+    account_id: str
+
+
+class FastmailJmapClient:
+    def __init__(
+        self,
+        token: str,
+        session_url: str = SESSION_URL,
+        timeout: float = 60.0,
+        max_retries: int = 3,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self.token = token
+        self.session_url = session_url
+        self.max_retries = max_retries
+        self.http = http_client or httpx.Client(timeout=timeout)
+        self._session: JmapSession | None = None
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/json",
+        }
+
+    def get_session(self) -> JmapSession:
+        if self._session is not None:
+            return self._session
+
+        response = self._request_with_retries("GET", self.session_url, headers=self.headers)
+        data = response.json()
+        account_id = data.get("primaryAccounts", {}).get(MAIL_CAPABILITY)
+        if not account_id:
+            account_id = self._find_mail_account(data)
+        if not account_id:
+            raise JmapError("No JMAP mail account is available for this token.")
+
+        self._session = JmapSession(
+            raw=data,
+            api_url=data["apiUrl"],
+            download_url=data["downloadUrl"],
+            username=data.get("username", ""),
+            account_id=account_id,
+        )
+        return self._session
+
+    def call(self, method: str, arguments: dict[str, Any], call_id: str = "0") -> dict[str, Any]:
+        session = self.get_session()
+        payload = {
+            "using": [CORE_CAPABILITY, MAIL_CAPABILITY],
+            "methodCalls": [[method, arguments, call_id]],
+        }
+        response = self._request_with_retries(
+            "POST",
+            session.api_url,
+            headers={**self.headers, "Content-Type": "application/json"},
+            json=payload,
+        )
+        data = response.json()
+        method_responses = data.get("methodResponses") or []
+        if not method_responses:
+            raise JmapError(f"No JMAP response for {method}.")
+        name, result, _returned_call_id = method_responses[0]
+        if name == "error":
+            raise JmapError(f"{method} failed: {result}")
+        if name != method:
+            raise JmapError(f"Unexpected JMAP response {name!r} for {method!r}.")
+        return result
+
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        session = self.get_session()
+        url = expand_download_url(
+            session.download_url,
+            {
+                "accountId": session.account_id,
+                "blobId": blob_id,
+                "type": media_type,
+                "name": name,
+            },
+        )
+        response = self._request_with_retries("GET", url, headers=self.headers)
+        return response.content
+
+    def _request_with_retries(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self.http.request(method, url, **kwargs)
+                if response.status_code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
+                    time.sleep(self._retry_delay(response, attempt))
+                    continue
+                response.raise_for_status()
+                return response
+            except httpx.HTTPError as exc:
+                last_error = exc
+                if attempt >= self.max_retries:
+                    break
+                time.sleep(2**attempt)
+        raise JmapError(f"HTTP request failed: {last_error}") from last_error
+
+    def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return float(retry_after)
+            except ValueError:
+                pass
+        return float(2**attempt)
+
+    def _find_mail_account(self, data: dict[str, Any]) -> str | None:
+        for account_id, account in (data.get("accounts") or {}).items():
+            if MAIL_CAPABILITY in (account.get("accountCapabilities") or {}):
+                return account_id
+        return None
+
+
+def expand_download_url(template: str, values: dict[str, str]) -> str:
+    quoted = {key: quote(value, safe="") for key, value in values.items()}
+    # Fastmail/JMAP templates are URI Template level 1. This covers the simple
+    # "{name}" variable form used by the session downloadUrl.
+    for key, value in quoted.items():
+        template = template.replace("{" + key + "}", value)
+    return Template(template).safe_substitute(quoted)

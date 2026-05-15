@@ -1,0 +1,76 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def parse_jmap_datetime(value: str | None, fallback: datetime | None = None) -> datetime:
+    if not value:
+        return fallback or utc_now()
+    normalized = value.replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return fallback or utc_now()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def safe_slug(value: str | None, max_length: int = 80) -> str:
+    source = value or "no-subject"
+    ascii_text = (
+        unicodedata.normalize("NFKD", source)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .lower()
+    )
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_text).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    if not slug:
+        slug = "no-subject"
+    return slug[:max_length].strip("-") or "no-subject"
+
+
+def safe_id(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", value)
+
+
+def message_basename(email: dict[str, Any], exported_at: datetime | None = None) -> str:
+    exported_at = exported_at or utc_now()
+    stamp = parse_jmap_datetime(
+        email.get("receivedAt") or email.get("sentAt"),
+        fallback=exported_at,
+    ).strftime("%Y-%m-%dT%H%M%SZ")
+    return f"{stamp}__{safe_id(email['id'])}__{safe_slug(email.get('subject'))}"
+
+
+def message_path(root: Path, email: dict[str, Any], exported_at: datetime | None = None) -> Path:
+    exported_at = exported_at or utc_now()
+    dt = parse_jmap_datetime(email.get("receivedAt") or email.get("sentAt"), fallback=exported_at)
+    return root / "mail" / f"{dt.year:04d}" / f"{dt.month:02d}" / f"{message_basename(email, exported_at)}.eml"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def write_ndjson(path: Path, rows: Iterable[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")

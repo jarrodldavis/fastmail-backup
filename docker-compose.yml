@@ -1,0 +1,9 @@
+services:
+  app:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./export:/export
+    working_dir: /app
