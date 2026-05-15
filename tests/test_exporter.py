@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from fastmail_backup.exporter import (
+    ExportInterrupted,
     FastmailExporter,
     build_message_record,
 )
@@ -188,6 +189,26 @@ def test_exporter_honors_sigterm_after_checkpoint_boundary(tmp_path: Path) -> No
     assert len((tmp_path / "messages.ndjson").read_text().splitlines()) == 1000
     assert "Checkpointing indexes..." in messages
     assert "Writing indexes..." in messages
+
+
+def test_exporter_honors_sigterm_before_next_page_fetch(tmp_path: Path) -> None:
+    client = PagedClient(page_size=1)
+    exporter = FastmailExporter(client, page_size=1)
+    page_fetches = 0
+
+    def stop_before_second_fetch() -> None:
+        nonlocal page_fetches
+        page_fetches += 1
+        if page_fetches == 2:
+            raise ExportInterrupted("SIGTERM")
+
+    pages = exporter.iter_email_pages(client.session, before_page_fetch=stop_before_second_fetch)
+
+    first_page = next(iter(pages))
+    assert first_page.position == 0
+    with pytest.raises(ExportInterrupted):
+        next(pages)
+    assert client.call_many_positions == [0]
 
 
 def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:

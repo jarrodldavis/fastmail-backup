@@ -107,7 +107,10 @@ class FastmailExporter:
         interrupted = False
         interrupt_signal: str | None = None
         try:
-            for email_result in self.iter_email_pages(session):
+            for email_result in self.iter_email_pages(
+                session,
+                before_page_fetch=lambda: raise_if_stop_requested(stop_requested),
+            ):
                 raise_if_stop_requested(stop_requested)
                 latest_total = email_result.total
                 self.progress(
@@ -201,7 +204,11 @@ class FastmailExporter:
         result = self.client.call("Mailbox/get", {"accountId": session.account_id, "ids": None}, "mailboxes")
         return {mailbox["id"]: mailbox for mailbox in result.get("list", [])}
 
-    def iter_email_pages(self, session: JmapSession) -> Iterable[EmailGetResult]:
+    def iter_email_pages(
+        self,
+        session: JmapSession,
+        before_page_fetch: Callable[[], None] | None = None,
+    ) -> Iterable[EmailGetResult]:
         position = 0
         while True:
             query_call_id = f"query-{position}"
@@ -229,6 +236,8 @@ class FastmailExporter:
                     get_call_id,
                 ],
             ]
+            if before_page_fetch is not None:
+                before_page_fetch()
             try:
                 responses = self.client.call_many(method_calls)
                 _query_name, query_result = responses[query_call_id]
