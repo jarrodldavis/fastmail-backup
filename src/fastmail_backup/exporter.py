@@ -271,7 +271,7 @@ class FastmailExporter:
             failed_messages=len(errors),
             skipped_messages=skipped_messages,
             elapsed_seconds=elapsed_seconds,
-            messages_per_second=messages_per_second(attempted_messages, elapsed_seconds),
+            messages_per_second=messages_per_second(attempted_messages - skipped_messages, elapsed_seconds),
             interrupted=interrupted,
         )
 
@@ -599,7 +599,7 @@ class FastmailExporter:
             "attempted_messages": attempted_messages,
             "download_workers": self.download_workers,
             "elapsed_seconds": round(elapsed_seconds, 3),
-            "messages_per_second": round(messages_per_second(attempted_messages, elapsed_seconds), 3),
+            "messages_per_second": round(messages_per_second(attempted_messages - skipped_messages, elapsed_seconds), 3),
         }
         write_json(output_dir / "manifest.json", manifest)
         write_json(output_dir / "mailboxes.json", mailboxes)
@@ -694,7 +694,7 @@ def format_total(total: int | None) -> str:
 def messages_per_second(attempted_messages: int, elapsed_seconds: float) -> float:
     if elapsed_seconds <= 0:
         return 0.0
-    return attempted_messages / elapsed_seconds
+    return max(attempted_messages, 0) / elapsed_seconds
 
 
 def format_export_progress(
@@ -705,7 +705,8 @@ def format_export_progress(
     failures: int,
     elapsed_seconds: float,
 ) -> str:
-    rate = messages_per_second(attempted, elapsed_seconds)
+    measured_messages = max(attempted - skipped, 0)
+    rate = messages_per_second(measured_messages, elapsed_seconds)
     eta = "?"
     if total is not None and rate > 0:
         remaining = max(total - attempted, 0)

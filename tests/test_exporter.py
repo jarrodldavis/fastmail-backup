@@ -359,9 +359,11 @@ def test_exporter_resumes_valid_existing_message_without_download(tmp_path: Path
 
     assert second.exported_messages == 2
     assert second.skipped_messages == 2
+    assert second.messages_per_second == 0
     assert client.download_count == 0
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["skipped_messages"] == 2
+    assert manifest["messages_per_second"] == 0
 
 
 def test_exporter_refreshes_metadata_when_resuming_existing_message(tmp_path: Path) -> None:
