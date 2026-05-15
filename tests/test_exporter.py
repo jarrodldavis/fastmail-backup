@@ -86,7 +86,10 @@ def test_exporter_uses_combined_query_get_pages(tmp_path: Path) -> None:
 
     assert summary.exported_messages == 2
     assert summary.failed_messages == 0
-    assert client.call_many_positions == [0, 1]
+    assert client.call_many_queries == [
+        {"position": 0, "anchor": None, "anchorOffset": None},
+        {"position": None, "anchor": "a", "anchorOffset": 1},
+    ]
     assert client.single_email_query_calls == 0
     assert len(list((tmp_path / "mail").rglob("*.eml"))) == 2
 
@@ -280,7 +283,34 @@ def test_exporter_honors_sigterm_before_next_page_fetch(tmp_path: Path) -> None:
     assert first_page.position == 0
     with pytest.raises(ExportInterrupted):
         next(pages)
-    assert client.call_many_positions == [0]
+    assert client.call_many_queries == [{"position": 0, "anchor": None, "anchorOffset": None}]
+
+
+def test_exporter_uses_anchor_paging_when_mailbox_moves(tmp_path: Path) -> None:
+    client = MovingMailboxClient()
+
+    summary = FastmailExporter(client, page_size=2).export(tmp_path)
+
+    assert summary.exported_messages == 4
+    rows = [json.loads(line) for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+    assert [row["id"] for row in rows] == ["a", "b", "c", "d"]
+    assert client.call_many_queries == [
+        {"position": 0, "anchor": None, "anchorOffset": None},
+        {"position": None, "anchor": "b", "anchorOffset": 1},
+    ]
+
+
+def test_exporter_records_anchor_not_found_as_page_fetch_error(tmp_path: Path) -> None:
+    client = AnchorNotFoundClient(page_size=1)
+
+    summary = FastmailExporter(client, page_size=1).export(tmp_path)
+
+    assert summary.exported_messages == 1
+    assert summary.interrupted is True
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"stage": "Email/query+Email/get"' in errors
+    assert '"position": 1' in errors
+    assert "anchorNotFound" in errors
 
 
 def test_exporter_downloads_page_concurrently_and_keeps_index_order(tmp_path: Path) -> None:
@@ -574,7 +604,7 @@ class PagedClient:
             sample_test_email("b", "b-b", "t2", b"Message-ID: <b@example.com>\r\nSubject: B\r\n\r\nB\r\n"),
         ]
         self.page_size = page_size
-        self.call_many_positions = []
+        self.call_many_queries = []
         self.single_email_query_calls = 0
 
     def get_session(self) -> JmapSession:
@@ -594,10 +624,19 @@ class PagedClient:
         query_call_id = method_calls[0][2]
         get_arguments = method_calls[1][1]
         get_call_id = method_calls[1][2]
-        position = query_arguments["position"]
-        self.call_many_positions.append(position)
+        self.call_many_queries.append(
+            {
+                "position": query_arguments.get("position"),
+                "anchor": query_arguments.get("anchor"),
+                "anchorOffset": query_arguments.get("anchorOffset"),
+            }
+        )
         assert get_arguments["#ids"] == {"resultOf": query_call_id, "name": "Email/query", "path": "/ids"}
-        page = self.messages[position : position + self.page_size]
+        if "anchor" in query_arguments:
+            start = next(index + 1 for index, message in enumerate(self.messages) if message["id"] == query_arguments["anchor"])
+        else:
+            start = query_arguments["position"]
+        page = self.messages[start : start + self.page_size]
         return {
             query_call_id: ("Email/query", {"ids": [message["id"] for message in page], "total": len(self.messages)}),
             get_call_id: ("Email/get", {"list": page}),
@@ -610,8 +649,7 @@ class PagedClient:
 
 class FailingSecondPageClient(PagedClient):
     def call_many(self, method_calls: list[list], using=None) -> dict:
-        position = method_calls[0][1]["position"]
-        if position == 1:
+        if method_calls[0][1].get("anchor") == "a":
             raise RuntimeError("page exploded")
         return super().call_many(method_calls, using)
 
@@ -686,6 +724,32 @@ class OutOfOrderGetClient(PagedClient):
             query_call_id: ("Email/query", {"ids": ids, "total": len(ids)}),
             get_call_id: ("Email/get", get_result),
         }
+
+
+class MovingMailboxClient(PagedClient):
+    def __init__(self) -> None:
+        super().__init__(page_size=2)
+        self.messages = [
+            sample_test_email("a", "b-a", "t1", b"Message-ID: <a@example.com>\r\nSubject: A\r\n\r\nA\r\n"),
+            sample_test_email("b", "b-b", "t2", b"Message-ID: <b@example.com>\r\nSubject: B\r\n\r\nB\r\n"),
+            sample_test_email("c", "b-c", "t3", b"Message-ID: <c@example.com>\r\nSubject: C\r\n\r\nC\r\n"),
+            sample_test_email("d", "b-d", "t4", b"Message-ID: <d@example.com>\r\nSubject: D\r\n\r\nD\r\n"),
+        ]
+
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        query_arguments = method_calls[0][1]
+        if query_arguments.get("anchor") == "b":
+            inserted = sample_test_email("new", "b-new", "t-new", b"Message-ID: <new@example.com>\r\nSubject: New\r\n\r\nNew\r\n")
+            if self.messages[0]["id"] != "new":
+                self.messages.insert(0, inserted)
+        return super().call_many(method_calls, using)
+
+
+class AnchorNotFoundClient(PagedClient):
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        if method_calls[0][1].get("anchor") == "a":
+            raise RuntimeError("anchorNotFound")
+        return super().call_many(method_calls, using)
 
 
 class CountingDelayedManyMessagesClient(ManyMessagesClient):

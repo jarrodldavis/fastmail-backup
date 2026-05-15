@@ -288,20 +288,26 @@ class FastmailExporter:
         before_page_fetch: Callable[[], None] | None = None,
     ) -> Iterable[EmailGetResult]:
         position = 0
+        anchor: str | None = None
         while True:
             query_call_id = f"query-{position}"
             get_call_id = f"emails-{position}"
+            query_arguments: dict[str, Any] = {
+                "accountId": session.account_id,
+                "collapseThreads": False,
+                "limit": self.effective_page_size(session),
+                "calculateTotal": True,
+                "sort": [{"property": "receivedAt", "isAscending": False}],
+            }
+            if anchor is None:
+                query_arguments["position"] = 0
+            else:
+                query_arguments["anchor"] = anchor
+                query_arguments["anchorOffset"] = 1
             method_calls = [
                 [
                     "Email/query",
-                    {
-                        "accountId": session.account_id,
-                        "collapseThreads": False,
-                        "position": position,
-                        "limit": self.effective_page_size(session),
-                        "calculateTotal": True,
-                        "sort": [{"property": "receivedAt", "isAscending": False}],
-                    },
+                    query_arguments,
                     query_call_id,
                 ],
                 [
@@ -334,6 +340,7 @@ class FastmailExporter:
                     count=len(page_ids),
                     total=query_result.get("total"),
                 )
+                anchor = page_ids[-1]
             position += len(page_ids)
             total = query_result.get("total")
             if not page_ids or (total is not None and position >= total):
