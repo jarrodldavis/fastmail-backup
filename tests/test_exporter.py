@@ -1,8 +1,10 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from fastmail_backup.exporter import (
+    ExportInterrupted,
     FastmailExporter,
     build_message_record,
 )
@@ -128,8 +130,44 @@ def test_exporter_records_interrupt_and_writes_partial_indexes(tmp_path: Path) -
     assert (tmp_path / "threads.ndjson").exists()
     errors = (tmp_path / "errors.ndjson").read_text()
     assert '"stage": "interrupted"' in errors
+    assert '"signal": "SIGINT"' in errors
+    assert '"failed_messages": 1' in errors
     assert '"exported_messages": 1' in errors
     assert '"interrupted": true' in (tmp_path / "manifest.json").read_text()
+
+
+def test_exporter_records_sigterm_and_writes_partial_indexes(tmp_path: Path) -> None:
+    client = SigtermDownloadClient(page_size=2)
+
+    summary = FastmailExporter(client, page_size=2).export(tmp_path)
+
+    assert summary.interrupted is True
+    assert summary.exported_messages == 1
+    assert summary.failed_messages == 1
+    assert len(list((tmp_path / "mail").rglob("*.eml"))) == 1
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["interrupted"] is True
+    assert manifest["checkpoint"] is False
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"stage": "interrupted"' in errors
+    assert '"signal": "SIGTERM"' in errors
+    assert '"failed_messages": 1' in errors
+
+
+def test_exporter_checkpoints_indexes_before_final_write(tmp_path: Path) -> None:
+    messages: list[str] = []
+    client = ManyMessagesClient(message_count=1001)
+    exporter = RecordingExporter(client, page_size=1000, progress=messages.append, checkpoint_interval=1000)
+
+    summary = exporter.export(tmp_path)
+
+    assert summary.exported_messages == 1001
+    assert "Checkpointing indexes..." in messages
+    assert messages.index("Checkpointing indexes...") < messages.index("Writing indexes...")
+    assert exporter.checkpoint_writes == [True, False]
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["checkpoint"] is False
+    assert manifest["attempted_messages"] == 1001
 
 
 def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
@@ -328,6 +366,28 @@ class InterruptingDownloadClient(PagedClient):
         if self.download_count == 2:
             raise KeyboardInterrupt
         return super().download_blob(blob_id, media_type, name)
+
+
+class SigtermDownloadClient(PagedClient):
+    def __init__(self, page_size: int) -> None:
+        super().__init__(page_size)
+        self.download_count = 0
+
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        self.download_count += 1
+        if self.download_count == 2:
+            raise ExportInterrupted("SIGTERM")
+        return super().download_blob(blob_id, media_type, name)
+
+
+class RecordingExporter(FastmailExporter):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.checkpoint_writes: list[bool] = []
+
+    def write_indexes(self, *args, **kwargs) -> None:
+        self.checkpoint_writes.append(kwargs["checkpoint"])
+        super().write_indexes(*args, **kwargs)
 
 
 def sample_test_email(email_id: str, blob_id: str, thread_id: str, raw: bytes) -> dict:

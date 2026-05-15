@@ -1,6 +1,8 @@
 from pathlib import Path
 
-from fastmail_backup.storage import message_path, safe_slug
+import pytest
+
+from fastmail_backup.storage import message_path, safe_slug, write_json, write_ndjson
 
 
 def test_safe_slug_handles_empty_and_symbols() -> None:
@@ -24,3 +26,34 @@ def test_message_path_uses_id_to_avoid_missing_date_subject_collisions(tmp_path:
     second = {"id": "two", "subject": "Same"}
 
     assert message_path(tmp_path, first) != message_path(tmp_path, second)
+
+
+def test_write_json_replaces_destination_atomically(tmp_path: Path) -> None:
+    path = tmp_path / "data.json"
+    write_json(path, {"version": 1})
+
+    write_json(path, {"version": 2})
+
+    assert '"version": 2' in path.read_text()
+
+
+def test_write_json_keeps_previous_file_on_serialization_failure(tmp_path: Path) -> None:
+    path = tmp_path / "data.json"
+    write_json(path, {"version": 1})
+
+    with pytest.raises(TypeError):
+        write_json(path, {"bad": {1, 2, 3}})
+
+    assert '"version": 1' in path.read_text()
+
+
+def test_write_ndjson_keeps_previous_file_on_row_failure(tmp_path: Path) -> None:
+    path = tmp_path / "rows.ndjson"
+    write_ndjson(path, [{"version": 1}])
+    before = {item.name for item in tmp_path.iterdir()}
+
+    with pytest.raises(TypeError):
+        write_ndjson(path, [{"version": 2}, {"bad": {1, 2, 3}}])
+
+    assert path.read_text() == '{"version": 1}\n'
+    assert {item.name for item in tmp_path.iterdir()} == before

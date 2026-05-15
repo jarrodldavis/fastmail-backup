@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import signal
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
@@ -62,16 +63,24 @@ class EmailPageFetchError(RuntimeError):
         super().__init__(str(cause))
 
 
+class ExportInterrupted(RuntimeError):
+    def __init__(self, signal_name: str) -> None:
+        self.signal_name = signal_name
+        super().__init__(signal_name)
+
+
 class FastmailExporter:
     def __init__(
         self,
         client: Any,
         page_size: int = 100,
         progress: Callable[[str], None] | None = None,
+        checkpoint_interval: int = 1000,
     ) -> None:
         self.client = client
         self.page_size = page_size
         self.progress = progress or noop_progress
+        self.checkpoint_interval = checkpoint_interval
 
     def export(self, output_dir: Path) -> ExportSummary:
         started_at = utc_now()
@@ -80,6 +89,8 @@ class FastmailExporter:
         session = self.client.get_session()
         mailboxes = self.fetch_mailboxes(session)
         self.progress(f"Loaded {len(mailboxes)} mailboxes for {session.username}")
+        previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, raise_sigterm)
 
         records: list[dict[str, Any]] = []
         thread_rows: dict[str, list[str]] = defaultdict(list)
@@ -87,6 +98,7 @@ class FastmailExporter:
         attempted_messages = 0
         latest_total: int | None = None
         interrupted = False
+        interrupt_signal: str | None = None
         try:
             for email_result in self.iter_email_pages(session):
                 latest_total = email_result.total
@@ -108,6 +120,8 @@ class FastmailExporter:
                         records.append(record)
                         if record.get("threadId"):
                             thread_rows[record["threadId"]].append(record["id"])
+                    except ExportInterrupted:
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         errors.append({"stage": "download", "id": email.get("id"), "error": str(exc)})
                     attempted_messages += 1
@@ -116,27 +130,64 @@ class FastmailExporter:
                             f"Exported {len(records)}/{format_total(latest_total)} messages, "
                             f"{len(errors)} failures"
                         )
+                    if self.should_checkpoint(attempted_messages):
+                        self.progress("Checkpointing indexes...")
+                        self.write_indexes(
+                            output_dir,
+                            session,
+                            mailboxes,
+                            records,
+                            thread_rows,
+                            errors,
+                            started_at,
+                            interrupted=False,
+                            checkpoint=True,
+                            attempted_messages=attempted_messages,
+                        )
         except EmailPageFetchError as exc:
             errors.append({"stage": "Email/query+Email/get", "position": exc.position, "error": str(exc.cause)})
+        except ExportInterrupted as exc:
+            interrupted = True
+            interrupt_signal = exc.signal_name
         except KeyboardInterrupt:
             interrupted = True
+            interrupt_signal = "SIGINT"
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)
+
+        if interrupted:
             errors.append(
                 {
                     "stage": "interrupted",
+                    "signal": interrupt_signal,
                     "exported_messages": len(records),
-                    "failed_messages": len(errors),
+                    "failed_messages": len(errors) + 1,
                     "attempted_messages": attempted_messages,
                 }
             )
 
         self.progress("Writing indexes...")
-        self.write_indexes(output_dir, session, mailboxes, records, thread_rows, errors, started_at, interrupted)
+        self.write_indexes(
+            output_dir,
+            session,
+            mailboxes,
+            records,
+            thread_rows,
+            errors,
+            started_at,
+            interrupted=interrupted,
+            checkpoint=False,
+            attempted_messages=attempted_messages,
+        )
         return ExportSummary(
             output_dir=output_dir,
             exported_messages=len(records),
             failed_messages=len(errors),
             interrupted=interrupted,
         )
+
+    def should_checkpoint(self, attempted_messages: int) -> bool:
+        return self.checkpoint_interval > 0 and attempted_messages % self.checkpoint_interval == 0
 
     def fetch_mailboxes(self, session: JmapSession) -> dict[str, dict[str, Any]]:
         result = self.client.call("Mailbox/get", {"accountId": session.account_id, "ids": None}, "mailboxes")
@@ -244,6 +295,8 @@ class FastmailExporter:
         errors: list[dict[str, Any]],
         started_at: datetime,
         interrupted: bool = False,
+        checkpoint: bool = False,
+        attempted_messages: int = 0,
     ) -> None:
         finished_at = utc_now()
         manifest = {
@@ -256,6 +309,8 @@ class FastmailExporter:
             "total_messages": len(records),
             "failed_messages": len(errors),
             "interrupted": interrupted,
+            "checkpoint": checkpoint,
+            "attempted_messages": attempted_messages,
         }
         write_json(output_dir / "manifest.json", manifest)
         write_json(output_dir / "mailboxes.json", mailboxes)
@@ -327,6 +382,11 @@ def build_thread_rows(thread_rows: dict[str, list[str]]) -> list[dict[str, Any]]
 
 def noop_progress(message: str) -> None:
     del message
+
+
+def raise_sigterm(signum: int, frame: Any) -> None:
+    del signum, frame
+    raise ExportInterrupted("SIGTERM")
 
 
 def format_total(total: int | None) -> str:
