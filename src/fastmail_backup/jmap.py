@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from string import Template
 from typing import Any
 from urllib.parse import quote
 
@@ -69,11 +68,28 @@ class FastmailJmapClient:
         )
         return self._session
 
-    def call(self, method: str, arguments: dict[str, Any], call_id: str = "0") -> dict[str, Any]:
+    def call(self, method: str, arguments: dict[str, Any], method_call_id: str = "0") -> dict[str, Any]:
+        """Run one JMAP method call and return its response arguments."""
+        responses = self.call_many([[method, arguments, method_call_id]])
+        name, result = responses[method_call_id]
+        if name != method:
+            raise JmapError(f"Unexpected JMAP response {name!r} for {method!r}.")
+        return result
+
+    def call_many(
+        self,
+        method_calls: list[list[Any]],
+        using: list[str] | None = None,
+    ) -> dict[str, tuple[str, dict[str, Any]]]:
+        """Run multiple JMAP calls.
+
+        Each method call has a client-supplied method_call_id. The server echoes
+        that id in methodResponses so callers can match responses to requests.
+        """
         session = self.get_session()
         payload = {
-            "using": [CORE_CAPABILITY, MAIL_CAPABILITY],
-            "methodCalls": [[method, arguments, call_id]],
+            "using": using or [CORE_CAPABILITY, MAIL_CAPABILITY],
+            "methodCalls": method_calls,
         }
         response = self._request_with_retries(
             "POST",
@@ -84,13 +100,14 @@ class FastmailJmapClient:
         data = response.json()
         method_responses = data.get("methodResponses") or []
         if not method_responses:
-            raise JmapError(f"No JMAP response for {method}.")
-        name, result, _returned_call_id = method_responses[0]
-        if name == "error":
-            raise JmapError(f"{method} failed: {result}")
-        if name != method:
-            raise JmapError(f"Unexpected JMAP response {name!r} for {method!r}.")
-        return result
+            raise JmapError("No JMAP responses returned.")
+
+        responses: dict[str, tuple[str, dict[str, Any]]] = {}
+        for name, result, returned_method_call_id in method_responses:
+            if name == "error":
+                raise JmapError(f"{returned_method_call_id} failed: {result}")
+            responses[returned_method_call_id] = (name, result)
+        return responses
 
     def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
         session = self.get_session()
@@ -145,4 +162,4 @@ def expand_download_url(template: str, values: dict[str, str]) -> str:
     # "{name}" variable form used by the session downloadUrl.
     for key, value in quoted.items():
         template = template.replace("{" + key + "}", value)
-    return Template(template).safe_substitute(quoted)
+    return template

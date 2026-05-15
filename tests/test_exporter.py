@@ -4,7 +4,6 @@ import pytest
 
 from fastmail_backup.exporter import (
     FastmailExporter,
-    attach_memo_links,
     build_message_record,
     build_dry_run_export,
 )
@@ -31,30 +30,27 @@ def test_message_record_maps_labels_pin_snooze_and_memo(tmp_path: Path) -> None:
     assert record["labels"] == ["Inbox", "Snoozed", "Memos"]
     assert record["pin"]["is_pinned"] is True
     assert record["snooze"] == {"status": "snoozed", "datetime": None}
-    assert record["memo"]["is_memo"] is True
+    assert record["memo"] == {"is_memo": True}
 
 
-def test_memo_links_use_references_and_thread() -> None:
-    records = [
-        {
-            "id": "e1",
-            "threadId": "t1",
-            "messageId": ["<original@example.com>"],
-            "inReplyTo": [],
-            "references": [],
-            "memo": {"is_memo": False, "related_message_ids": []},
-        },
-        {
-            "id": "memo1",
-            "threadId": "t1",
-            "messageId": ["<memo@example.com>"],
-            "inReplyTo": ["<original@example.com>"],
-            "references": ["<original@example.com>"],
-            "memo": {"is_memo": True, "related_message_ids": []},
-        },
-    ]
-    linked = attach_memo_links(records, {})
-    assert linked[1]["memo"]["related_message_ids"] == ["e1"]
+def test_memo_record_preserves_standard_email_association_fields(tmp_path: Path) -> None:
+    mailboxes = {"memos": {"id": "memos", "name": "Memos", "role": None}}
+    email = {
+        "id": "memo1",
+        "blobId": "b1",
+        "threadId": "t1",
+        "mailboxIds": {"memos": True},
+        "keywords": {},
+        "messageId": ["<memo@example.com>"],
+        "inReplyTo": ["<original@example.com>"],
+        "references": ["<original@example.com>"],
+        "subject": "Memo",
+    }
+    record = build_message_record(email, mailboxes, tmp_path / "memo.eml", tmp_path / "memo.json", b"raw", email_export_time())
+    assert record["memo"] == {"is_memo": True}
+    assert record["threadId"] == "t1"
+    assert record["inReplyTo"] == ["<original@example.com>"]
+    assert record["references"] == ["<original@example.com>"]
 
 
 def test_exporter_records_size_mismatch_as_error(tmp_path: Path) -> None:
@@ -75,6 +71,17 @@ def test_exporter_records_not_found_and_exports_partial_batch(tmp_path: Path) ->
     errors = (tmp_path / "errors.ndjson").read_text()
     assert '"id": "missing"' in errors
     assert '"reason": "notFound"' in errors
+
+
+def test_exporter_uses_combined_query_get_pages(tmp_path: Path) -> None:
+    client = PagedClient(page_size=1)
+    summary = FastmailExporter(client, page_size=1, batch_size=10).export(tmp_path)
+
+    assert summary.exported_messages == 2
+    assert summary.failed_messages == 0
+    assert client.call_many_positions == [0, 1]
+    assert client.single_email_query_calls == 0
+    assert len(list((tmp_path / "mail").rglob("*.eml"))) == 2
 
 
 def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
@@ -110,24 +117,32 @@ class MismatchClient:
         del arguments, call_id
         if method == "Mailbox/get":
             return {"list": [{"id": "inbox", "name": "Inbox", "role": "inbox"}]}
-        if method == "Email/query":
-            return {"ids": ["e1"], "total": 1}
-        if method == "Email/get":
-            return {
-                "list": [
-                    {
-                        "id": "e1",
-                        "blobId": "b1",
-                        "threadId": "t1",
-                        "mailboxIds": {"inbox": True},
-                        "keywords": {},
-                        "size": 4,
-                        "receivedAt": "2025-01-01T00:00:00Z",
-                        "subject": "Mismatch",
-                    }
-                ]
-            }
         raise AssertionError(method)
+
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        del using
+        query_call_id = method_calls[0][2]
+        get_call_id = method_calls[1][2]
+        return {
+            query_call_id: ("Email/query", {"ids": ["e1"], "total": 1}),
+            get_call_id: (
+                "Email/get",
+                {
+                    "list": [
+                        {
+                            "id": "e1",
+                            "blobId": "b1",
+                            "threadId": "t1",
+                            "mailboxIds": {"inbox": True},
+                            "keywords": {},
+                            "size": 4,
+                            "receivedAt": "2025-01-01T00:00:00Z",
+                            "subject": "Mismatch",
+                        }
+                    ]
+                },
+            ),
+        }
 
     def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
         del blob_id, media_type, name
@@ -152,27 +167,96 @@ class PartialNotFoundClient:
         del call_id
         if method == "Mailbox/get":
             return {"list": [{"id": "inbox", "name": "Inbox", "role": "inbox"}]}
-        if method == "Email/query":
-            return {"ids": ["ok", "missing"], "total": 2}
-        if method == "Email/get":
-            assert arguments["ids"] == ["ok", "missing"]
-            return {
-                "list": [
-                    {
-                        "id": "ok",
-                        "blobId": "b-ok",
-                        "threadId": "t1",
-                        "mailboxIds": {"inbox": True},
-                        "keywords": {},
-                        "size": len(self.raw),
-                        "receivedAt": "2025-01-01T00:00:00Z",
-                        "subject": "OK",
-                    }
-                ],
-                "notFound": ["missing"],
-            }
         raise AssertionError(method)
+
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        del using
+        query_call_id = method_calls[0][2]
+        get_call_id = method_calls[1][2]
+        return {
+            query_call_id: ("Email/query", {"ids": ["ok", "missing"], "total": 2}),
+            get_call_id: (
+                "Email/get",
+                {
+                    "list": [
+                        {
+                            "id": "ok",
+                            "blobId": "b-ok",
+                            "threadId": "t1",
+                            "mailboxIds": {"inbox": True},
+                            "keywords": {},
+                            "size": len(self.raw),
+                            "receivedAt": "2025-01-01T00:00:00Z",
+                            "subject": "OK",
+                        }
+                    ],
+                    "notFound": ["missing"],
+                },
+            ),
+        }
 
     def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
         del blob_id, media_type, name
         return self.raw
+
+
+class PagedClient:
+    def __init__(self, page_size: int) -> None:
+        self.session = JmapSession(
+            raw={"capabilities": {}},
+            api_url="https://example.invalid/api",
+            download_url="https://example.invalid/download/{accountId}/{blobId}/{name}?type={type}",
+            username="test@example.com",
+            account_id="account",
+        )
+        self.messages = [
+            sample_test_email("a", "b-a", "t1", b"Message-ID: <a@example.com>\r\nSubject: A\r\n\r\nA\r\n"),
+            sample_test_email("b", "b-b", "t2", b"Message-ID: <b@example.com>\r\nSubject: B\r\n\r\nB\r\n"),
+        ]
+        self.page_size = page_size
+        self.call_many_positions = []
+        self.single_email_query_calls = 0
+
+    def get_session(self) -> JmapSession:
+        return self.session
+
+    def call(self, method: str, arguments: dict, call_id: str = "0") -> dict:
+        del arguments, call_id
+        if method == "Mailbox/get":
+            return {"list": [{"id": "inbox", "name": "Inbox", "role": "inbox"}]}
+        if method == "Email/query":
+            self.single_email_query_calls += 1
+        raise AssertionError(method)
+
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        del using
+        query_arguments = method_calls[0][1]
+        query_call_id = method_calls[0][2]
+        get_arguments = method_calls[1][1]
+        get_call_id = method_calls[1][2]
+        position = query_arguments["position"]
+        self.call_many_positions.append(position)
+        assert get_arguments["#ids"] == {"resultOf": query_call_id, "name": "Email/query", "path": "/ids"}
+        page = self.messages[position : position + self.page_size]
+        return {
+            query_call_id: ("Email/query", {"ids": [message["id"] for message in page], "total": len(self.messages)}),
+            get_call_id: ("Email/get", {"list": page}),
+        }
+
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        del media_type, name
+        return next(message["_raw"] for message in self.messages if message["blobId"] == blob_id)
+
+
+def sample_test_email(email_id: str, blob_id: str, thread_id: str, raw: bytes) -> dict:
+    return {
+        "id": email_id,
+        "blobId": blob_id,
+        "threadId": thread_id,
+        "mailboxIds": {"inbox": True},
+        "keywords": {},
+        "size": len(raw),
+        "receivedAt": "2025-01-01T00:00:00Z",
+        "subject": email_id.upper(),
+        "_raw": raw,
+    }

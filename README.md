@@ -67,3 +67,16 @@ mail/YYYY/MM/YYYY-MM-DDTHHMMSSZ__<emailId>__<slug>.json
 The `.eml` files are the exact raw RFC 5322 blobs returned by JMAP. Sidecar JSON
 is authoritative for labels, mailbox ids, keywords, pin status, snooze status,
 memo links, hashes, and export audit metadata.
+
+## Fastmail Feature Notes
+
+Fastmail documents snoozed messages as messages moved to a mailbox named
+`Snoozed`; third-party protocols can view them there but cannot configure
+snooze. The exporter records snoozed membership when that mailbox is present,
+but leaves `snooze.datetime` as `null` unless a future readable API field is
+found.
+
+Fastmail documents private memos in third-party mail apps as regular replies in
+a folder called `Memos`. The exporter preserves them as ordinary `.eml` files
+and marks `memo.is_memo` in the JSON sidecar while retaining standard
+`threadId`, `inReplyTo`, and `references` fields for association.

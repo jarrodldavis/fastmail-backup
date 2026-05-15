@@ -46,6 +46,7 @@ class ExportSummary:
 
 @dataclass(frozen=True)
 class EmailGetResult:
+    ids: list[str]
     emails: list[dict[str, Any]]
     not_found: list[str]
 
@@ -62,60 +63,80 @@ class FastmailExporter:
 
         session = self.client.get_session()
         mailboxes = self.fetch_mailboxes(session)
-        email_ids = self.fetch_all_email_ids(session)
 
         records: list[dict[str, Any]] = []
+        thread_rows: dict[str, list[str]] = defaultdict(list)
         errors: list[dict[str, Any]] = []
-        for batch_ids in chunks(email_ids, self.batch_size):
+        for email_result in self.iter_email_pages(session):
+            batch_ids = email_result.ids
             try:
-                email_result = self.fetch_emails(session, batch_ids)
+                returned_ids = {email["id"] for email in email_result.emails}
+                missing_ids = sorted(set(batch_ids) - returned_ids - set(email_result.not_found))
+                for email_id in [*email_result.not_found, *missing_ids]:
+                    errors.append({"stage": "Email/get", "id": email_id, "reason": "notFound"})
+
+                for email in email_result.emails:
+                    try:
+                        record = self.export_email(output_dir, session, mailboxes, email, started_at)
+                        records.append(record)
+                        if record.get("threadId"):
+                            thread_rows[record["threadId"]].append(record["id"])
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append({"stage": "download", "id": email.get("id"), "error": str(exc)})
             except Exception as exc:  # noqa: BLE001 - keep export moving and record context.
-                errors.append({"stage": "Email/get", "ids": batch_ids, "error": str(exc)})
+                errors.append({"stage": "Email/query+Email/get", "ids": batch_ids, "error": str(exc)})
                 continue
 
-            returned_ids = {email["id"] for email in email_result.emails}
-            missing_ids = sorted(set(batch_ids) - returned_ids - set(email_result.not_found))
-            for email_id in [*email_result.not_found, *missing_ids]:
-                errors.append({"stage": "Email/get", "id": email_id, "reason": "notFound"})
-
-            for email in email_result.emails:
-                try:
-                    records.append(self.export_email(output_dir, session, mailboxes, email, started_at))
-                except Exception as exc:  # noqa: BLE001
-                    errors.append({"stage": "download", "id": email.get("id"), "error": str(exc)})
-
-        records = attach_memo_links(records, mailboxes)
-        self.rewrite_sidecars(records)
-        self.write_indexes(output_dir, session, mailboxes, records, errors, started_at)
+        self.write_indexes(output_dir, session, mailboxes, records, thread_rows, errors, started_at)
         return ExportSummary(output_dir=output_dir, exported_messages=len(records), failed_messages=len(errors))
 
     def fetch_mailboxes(self, session: JmapSession) -> dict[str, dict[str, Any]]:
         result = self.client.call("Mailbox/get", {"accountId": session.account_id, "ids": None}, "mailboxes")
         return {mailbox["id"]: mailbox for mailbox in result.get("list", [])}
 
-    def fetch_all_email_ids(self, session: JmapSession) -> list[str]:
+    def iter_email_pages(self, session: JmapSession) -> Iterable[EmailGetResult]:
         position = 0
-        ids: list[str] = []
         while True:
-            result = self.client.call(
-                "Email/query",
-                {
-                    "accountId": session.account_id,
-                    "collapseThreads": False,
-                    "position": position,
-                    "limit": self.page_size,
-                    "calculateTotal": True,
-                    "sort": [{"property": "receivedAt", "isAscending": False}],
-                },
-                f"query-{position}",
+            query_call_id = f"query-{position}"
+            get_call_id = f"emails-{position}"
+            responses = self.client.call_many(
+                [
+                    [
+                        "Email/query",
+                        {
+                            "accountId": session.account_id,
+                            "collapseThreads": False,
+                            "position": position,
+                            "limit": self.page_size,
+                            "calculateTotal": True,
+                            "sort": [{"property": "receivedAt", "isAscending": False}],
+                        },
+                        query_call_id,
+                    ],
+                    [
+                        "Email/get",
+                        {
+                            "accountId": session.account_id,
+                            "#ids": {"resultOf": query_call_id, "name": "Email/query", "path": "/ids"},
+                            "properties": EMAIL_PROPERTIES,
+                        },
+                        get_call_id,
+                    ],
+                ]
             )
-            page_ids = result.get("ids", [])
-            ids.extend(page_ids)
+            _query_name, query_result = responses[query_call_id]
+            _get_name, get_result = responses[get_call_id]
+            page_ids = query_result.get("ids", [])
+            if page_ids:
+                yield EmailGetResult(
+                    ids=page_ids,
+                    emails=get_result.get("list", []),
+                    not_found=get_result.get("notFound", []),
+                )
             position += len(page_ids)
-            total = result.get("total")
+            total = query_result.get("total")
             if not page_ids or (total is not None and position >= total):
                 break
-        return ids
 
     def fetch_emails(self, session: JmapSession, ids: list[str]) -> EmailGetResult:
         result = self.client.call(
@@ -123,7 +144,7 @@ class FastmailExporter:
             {"accountId": session.account_id, "ids": ids, "properties": EMAIL_PROPERTIES},
             "emails",
         )
-        return EmailGetResult(emails=result.get("list", []), not_found=result.get("notFound", []))
+        return EmailGetResult(ids=ids, emails=result.get("list", []), not_found=result.get("notFound", []))
 
     def export_email(
         self,
@@ -153,16 +174,13 @@ class FastmailExporter:
         write_json(sidecar_path, record)
         return record
 
-    def rewrite_sidecars(self, records: list[dict[str, Any]]) -> None:
-        for record in records:
-            write_json(Path(record["export"]["sidecar_path"]), record)
-
     def write_indexes(
         self,
         output_dir: Path,
         session: JmapSession,
         mailboxes: dict[str, dict[str, Any]],
         records: list[dict[str, Any]],
+        thread_rows: dict[str, list[str]],
         errors: list[dict[str, Any]],
         started_at: datetime,
     ) -> None:
@@ -180,7 +198,7 @@ class FastmailExporter:
         write_json(output_dir / "manifest.json", manifest)
         write_json(output_dir / "mailboxes.json", mailboxes)
         write_ndjson(output_dir / "messages.ndjson", records)
-        write_ndjson(output_dir / "threads.ndjson", build_thread_rows(records))
+        write_ndjson(output_dir / "threads.ndjson", build_thread_rows(thread_rows))
         write_ndjson(output_dir / "errors.ndjson", errors)
 
 
@@ -195,6 +213,8 @@ def build_message_record(
     mailbox_ids = sorted((email.get("mailboxIds") or {}).keys())
     mailbox_names = [mailboxes.get(mailbox_id, {}).get("name", mailbox_id) for mailbox_id in mailbox_ids]
     keywords = email.get("keywords") or {}
+    # Fastmail documents memos as regular replies in a "Memos" folder and
+    # snoozed messages as visible in a "Snoozed" mailbox for third-party apps.
     is_memo = has_named_mailbox(mailbox_ids, mailboxes, {"memo", "memos"})
     is_snoozed = has_named_mailbox(mailbox_ids, mailboxes, {"snoozed"})
     return {
@@ -220,7 +240,7 @@ def build_message_record(
         "keywords": keywords,
         "pin": {"is_pinned": keywords.get("$flagged") is True},
         "snooze": {"status": "snoozed" if is_snoozed else "none", "datetime": None},
-        "memo": {"is_memo": is_memo, "related_message_ids": []},
+        "memo": {"is_memo": is_memo},
         "hasAttachment": email.get("hasAttachment"),
         "preview": email.get("preview"),
         "body": {
@@ -239,36 +259,8 @@ def build_message_record(
     }
 
 
-def attach_memo_links(records: list[dict[str, Any]], mailboxes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    del mailboxes
-    message_id_to_record_id: dict[str, str] = {}
-    by_thread: dict[str, list[str]] = defaultdict(list)
-    for record in records:
-        for message_id in record.get("messageId", []):
-            message_id_to_record_id[message_id] = record["id"]
-        if record.get("threadId"):
-            by_thread[record["threadId"]].append(record["id"])
-
-    for record in records:
-        if not record["memo"]["is_memo"]:
-            continue
-        related = set()
-        for message_id in [*record.get("inReplyTo", []), *record.get("references", [])]:
-            if message_id in message_id_to_record_id:
-                related.add(message_id_to_record_id[message_id])
-        for same_thread_id in by_thread.get(record.get("threadId"), []):
-            if same_thread_id != record["id"]:
-                related.add(same_thread_id)
-        record["memo"]["related_message_ids"] = sorted(related)
-    return records
-
-
-def build_thread_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    threads: dict[str, list[str]] = defaultdict(list)
-    for record in records:
-        if record.get("threadId"):
-            threads[record["threadId"]].append(record["id"])
-    return [{"threadId": thread_id, "messageIds": ids} for thread_id, ids in sorted(threads.items())]
+def build_thread_rows(thread_rows: dict[str, list[str]]) -> list[dict[str, Any]]:
+    return [{"threadId": thread_id, "messageIds": ids} for thread_id, ids in sorted(thread_rows.items())]
 
 
 def has_named_mailbox(
@@ -282,11 +274,6 @@ def has_named_mailbox(
         if name in normalized_names or role in normalized_names:
             return True
     return False
-
-
-def chunks(values: list[str], size: int) -> Iterable[list[str]]:
-    for index in range(0, len(values), size):
-        yield values[index : index + size]
 
 
 def build_dry_run_export(output_dir: Path) -> ExportSummary:
@@ -318,15 +305,23 @@ def build_dry_run_export(output_dir: Path) -> ExportSummary:
             del call_id
             if method == "Mailbox/get":
                 return {"list": list(self.mailboxes.values())}
-            if method == "Email/query":
-                position = arguments.get("position", 0)
-                limit = arguments.get("limit", 100)
-                ids = [message["id"] for message in self.messages]
-                return {"ids": ids[position : position + limit], "total": len(ids)}
-            if method == "Email/get":
-                wanted = set(arguments["ids"])
-                return {"list": [message for message in self.messages if message["id"] in wanted]}
             raise AssertionError(method)
+
+        def call_many(self, method_calls: list[list[Any]], using: list[str] | None = None) -> dict[str, tuple[str, dict[str, Any]]]:
+            del using
+            query_method, query_arguments, query_call_id = method_calls[0]
+            get_method, _get_arguments, get_call_id = method_calls[1]
+            assert query_method == "Email/query"
+            assert get_method == "Email/get"
+            position = query_arguments.get("position", 0)
+            limit = query_arguments.get("limit", 100)
+            ids = [message["id"] for message in self.messages]
+            page_ids = ids[position : position + limit]
+            wanted = set(page_ids)
+            return {
+                query_call_id: ("Email/query", {"ids": page_ids, "total": len(ids)}),
+                get_call_id: ("Email/get", {"list": [message for message in self.messages if message["id"] in wanted]}),
+            }
 
         def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
             del media_type, name

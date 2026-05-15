@@ -53,3 +53,42 @@ def test_client_auth_headers_and_method_call() -> None:
     result = client.call("Mailbox/get", {"accountId": "acc1", "ids": None}, "mailboxes")
     assert result["list"][0]["id"] == "inbox"
     assert seen_auth == ["Bearer secret", "Bearer secret"]
+
+
+def test_call_many_matches_responses_by_method_call_id() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/session"):
+            return httpx.Response(
+                200,
+                json={
+                    "apiUrl": "https://api.example.invalid/jmap/api",
+                    "downloadUrl": "https://download.example.invalid/{accountId}/{blobId}/{name}?type={type}",
+                    "username": "user@example.com",
+                    "primaryAccounts": {"urn:ietf:params:jmap:mail": "acc1"},
+                    "accounts": {},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "methodResponses": [
+                    ["Email/get", {"list": [{"id": "a"}]}, "emails"],
+                    ["Email/query", {"ids": ["a"]}, "query"],
+                ]
+            },
+        )
+
+    client = FastmailJmapClient(
+        token="secret",
+        session_url="https://api.example.invalid/jmap/session",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    responses = client.call_many(
+        [
+            ["Email/query", {"accountId": "acc1"}, "query"],
+            ["Email/get", {"accountId": "acc1", "#ids": {"resultOf": "query", "name": "Email/query", "path": "/ids"}}, "emails"],
+        ]
+    )
+
+    assert responses["query"] == ("Email/query", {"ids": ["a"]})
+    assert responses["emails"] == ("Email/get", {"list": [{"id": "a"}]})
