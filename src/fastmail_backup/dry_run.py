@@ -46,9 +46,15 @@ class DryRunJmapClient:
         assert query_method == "Email/query"
         assert get_method == "Email/get"
 
-        position = query_arguments.get("position", 0)
         limit = query_arguments.get("limit", 100)
         ids = [message["id"] for message in self.messages]
+        if "anchor" in query_arguments:
+            try:
+                position = ids.index(query_arguments["anchor"]) + query_arguments.get("anchorOffset", 0)
+            except ValueError as exc:
+                raise RuntimeError("anchorNotFound") from exc
+        else:
+            position = query_arguments.get("position", 0)
         page_ids = ids[position : position + limit]
         wanted = set(page_ids)
         return {

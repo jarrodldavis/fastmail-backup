@@ -13,7 +13,7 @@ from fastmail_backup.exporter import (
     PageExportInterrupted,
     build_message_record,
 )
-from fastmail_backup.dry_run import build_dry_run_export
+from fastmail_backup.dry_run import DryRunJmapClient, build_dry_run_export
 from fastmail_backup.jmap import JmapSession
 
 
@@ -482,6 +482,14 @@ def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
     assert (tmp_path / "messages.ndjson").exists()
     assert len(list((tmp_path / "mail").rglob("*.eml"))) == 3
     assert len(list((tmp_path / "mail").rglob("*.json"))) == 3
+
+
+def test_dry_run_client_supports_anchor_paging(tmp_path: Path) -> None:
+    summary = FastmailExporter(DryRunJmapClient(), page_size=1).export(tmp_path)
+    ids = [json.loads(line)["id"] for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+
+    assert summary.exported_messages == 3
+    assert ids == ["e1", "e2", "e3"]
 
 
 def email_export_time():
