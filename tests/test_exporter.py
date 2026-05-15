@@ -266,6 +266,31 @@ def test_exporter_honors_sigterm_after_checkpoint_boundary(tmp_path: Path) -> No
     assert "Writing indexes..." in messages
 
 
+def test_exporter_writes_manifest_last_as_index_commit_marker(monkeypatch, tmp_path: Path) -> None:
+    client = ManyMessagesClient(message_count=1)
+    exporter = FastmailExporter(client, page_size=1)
+    exporter.export(tmp_path)
+    original_manifest = json.loads((tmp_path / "manifest.json").read_text())
+
+    client.messages.append(
+        sample_test_email("e1", "b-1", "t1", b"Message-ID: <1@example.com>\r\nSubject: 1\r\n\r\nBody\r\n")
+    )
+
+    def failing_write_ndjson(path: Path, rows) -> None:
+        if path.name == "errors.ndjson":
+            raise OSError("index write interrupted")
+        from fastmail_backup.storage import write_ndjson
+
+        write_ndjson(path, rows)
+
+    monkeypatch.setattr("fastmail_backup.exporter.write_ndjson", failing_write_ndjson)
+
+    with pytest.raises(OSError, match="index write interrupted"):
+        exporter.export(tmp_path)
+
+    assert json.loads((tmp_path / "manifest.json").read_text()) == original_manifest
+
+
 def test_exporter_honors_sigterm_before_next_page_fetch(tmp_path: Path) -> None:
     client = PagedClient(page_size=1)
     exporter = FastmailExporter(client, page_size=1)

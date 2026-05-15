@@ -601,11 +601,11 @@ class FastmailExporter:
             "elapsed_seconds": round(elapsed_seconds, 3),
             "messages_per_second": round(messages_per_second(attempted_messages - skipped_messages, elapsed_seconds), 3),
         }
-        write_json(output_dir / "manifest.json", manifest)
         write_json(output_dir / "mailboxes.json", mailboxes)
         write_ndjson(output_dir / "messages.ndjson", records)
         write_ndjson(output_dir / "threads.ndjson", build_thread_rows(thread_rows))
         write_ndjson(output_dir / "errors.ndjson", errors)
+        write_json(output_dir / "manifest.json", manifest)
 
 
 def build_message_record(
