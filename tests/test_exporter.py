@@ -9,6 +9,8 @@ import pytest
 from fastmail_backup.exporter import (
     ExportInterrupted,
     FastmailExporter,
+    MessageExportResult,
+    PageExportInterrupted,
     build_message_record,
 )
 from fastmail_backup.dry_run import build_dry_run_export
@@ -104,6 +106,20 @@ def test_exporter_reports_progress_events(tmp_path: Path) -> None:
     assert messages[3] == "Writing indexes..."
 
 
+def test_exporter_reports_progress_before_full_page_finishes(tmp_path: Path) -> None:
+    client = FrontFastBackSlowClient(message_count=200, fast_count=100)
+    progress_events: list[tuple[str, int]] = []
+
+    def record_progress(message: str) -> None:
+        progress_events.append((message, client.completed_downloads))
+
+    summary = FastmailExporter(client, page_size=200, download_workers=8, progress=record_progress).export(tmp_path)
+
+    assert summary.exported_messages == 200
+    first_100 = next(event for event in progress_events if event[0].startswith("Exported 100/200 messages"))
+    assert first_100[1] < 200
+
+
 def test_exporter_records_page_fetch_error_and_writes_partial_indexes(tmp_path: Path) -> None:
     client = FailingSecondPageClient(page_size=1)
     summary = FastmailExporter(client, page_size=1).export(tmp_path)
@@ -168,6 +184,23 @@ def test_exporter_drains_in_flight_downloads_after_main_thread_keyboard_interrup
     assert client.download_count == 2
     rows = [json.loads(line) for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
     assert [row["id"] for row in rows] == ["e0", "e1"]
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["attempted_messages"] == 2
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"signal": "SIGINT"' in errors
+
+
+def test_exporter_does_not_count_cancelled_page_order_placeholders(tmp_path: Path) -> None:
+    client = ManyMessagesClient(message_count=3)
+    exporter = PlaceholderInterruptExporter(client, page_size=3, download_workers=2)
+
+    summary = exporter.export(tmp_path)
+
+    assert summary.interrupted is True
+    assert summary.exported_messages == 2
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["attempted_messages"] == 2
+    assert len((tmp_path / "messages.ndjson").read_text().splitlines()) == 2
     errors = (tmp_path / "errors.ndjson").read_text()
     assert '"signal": "SIGINT"' in errors
 
@@ -214,18 +247,18 @@ def test_exporter_checkpoints_indexes_before_final_write(tmp_path: Path) -> None
 def test_exporter_honors_sigterm_after_checkpoint_boundary(tmp_path: Path) -> None:
     messages: list[str] = []
     client = ManyMessagesClient(message_count=1001)
-    exporter = SigtermAfterCheckpointExporter(client, page_size=1000, progress=messages.append, checkpoint_interval=1000)
+    exporter = SigtermAfterCheckpointExporter(client, page_size=1001, progress=messages.append, checkpoint_interval=1000)
 
     summary = exporter.export(tmp_path)
 
     assert summary.interrupted is True
-    assert summary.exported_messages == 1000
+    assert summary.exported_messages == 1001
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["checkpoint"] is False
     assert manifest["interrupted"] is True
-    assert manifest["attempted_messages"] == 1000
+    assert manifest["attempted_messages"] == 1001
     json.loads((tmp_path / "manifest.json").read_text())
-    assert len((tmp_path / "messages.ndjson").read_text().splitlines()) == 1000
+    assert len((tmp_path / "messages.ndjson").read_text().splitlines()) == 1001
     assert "Checkpointing indexes..." in messages
     assert "Writing indexes..." in messages
 
@@ -618,6 +651,24 @@ class CountingDelayedManyMessagesClient(ManyMessagesClient):
         return super().download_blob(blob_id, media_type, name)
 
 
+class FrontFastBackSlowClient(ManyMessagesClient):
+    def __init__(self, message_count: int, fast_count: int) -> None:
+        super().__init__(message_count)
+        self.fast_count = fast_count
+        self.completed_downloads = 0
+        self.completed_lock = threading.Lock()
+
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        index = int(blob_id.removeprefix("b-"))
+        if index >= self.fast_count:
+            time.sleep(0.02)
+        try:
+            return super().download_blob(blob_id, media_type, name)
+        finally:
+            with self.completed_lock:
+                self.completed_downloads += 1
+
+
 class InterruptingDownloadClient(PagedClient):
     def __init__(self, page_size: int) -> None:
         super().__init__(page_size)
@@ -677,6 +728,14 @@ class MainThreadInterruptExporter(FastmailExporter):
                 time.sleep(0.001)
             raise KeyboardInterrupt
         return super().wait_for_page_futures(pending)
+
+
+class PlaceholderInterruptExporter(FastmailExporter):
+    def export_email_page(self, output_dir, session, mailboxes, emails, exported_at, stop_requested):
+        yield self.export_email_result(output_dir, session, mailboxes, emails[0], exported_at, 0)
+        yield MessageExportResult(index=1, email_id="", accounted=False)
+        yield self.export_email_result(output_dir, session, mailboxes, emails[2], exported_at, 2)
+        raise PageExportInterrupted("SIGINT", [])
 
 
 class SigtermAfterCheckpointExporter(RecordingExporter):

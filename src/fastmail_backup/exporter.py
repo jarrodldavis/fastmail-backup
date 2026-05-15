@@ -8,7 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from .jmap import JmapSession
 from .storage import atomic_write_bytes, message_path, sha256_bytes, utc_now, write_json, write_ndjson
@@ -69,6 +69,7 @@ class MessageExportResult:
     record: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
     skipped: bool = False
+    accounted: bool = True
 
 
 @dataclass
@@ -153,20 +154,13 @@ class FastmailExporter:
                 for email_id in [*email_result.not_found, *missing_ids]:
                     errors.append({"stage": "Email/get", "id": email_id, "reason": "notFound"})
 
-                try:
-                    page_results = self.export_email_page(
-                        output_dir=output_dir,
-                        session=session,
-                        mailboxes=mailboxes,
-                        emails=email_result.emails,
-                        exported_at=started_at,
-                        stop_requested=stop_requested,
-                    )
-                    page_interrupt_signal = None
-                except PageExportInterrupted as exc:
-                    page_results = exc.results
-                    page_interrupt_signal = exc.signal_name
-                for result in page_results:
+                page_results: dict[int, MessageExportResult] = {}
+                next_page_index = 0
+
+                def account_result(result: MessageExportResult) -> None:
+                    nonlocal attempted_messages, skipped_messages
+                    if not result.accounted:
+                        return
                     if result.error is not None:
                         errors.append(result.error)
                     elif result.record is not None:
@@ -203,7 +197,30 @@ class FastmailExporter:
                             skipped_messages=skipped_messages,
                             elapsed_seconds=time.monotonic() - started_monotonic,
                         )
-                        raise_if_stop_requested(stop_requested)
+
+                def flush_page_results() -> None:
+                    nonlocal next_page_index
+                    while next_page_index in page_results:
+                        account_result(page_results.pop(next_page_index))
+                        next_page_index += 1
+
+                try:
+                    for result in self.export_email_page(
+                        output_dir=output_dir,
+                        session=session,
+                        mailboxes=mailboxes,
+                        emails=email_result.emails,
+                        exported_at=started_at,
+                        stop_requested=stop_requested,
+                    ):
+                        page_results[result.index] = result
+                        flush_page_results()
+                    page_interrupt_signal = None
+                except PageExportInterrupted as exc:
+                    page_interrupt_signal = exc.signal_name
+                    for result in exc.results:
+                        page_results[result.index] = result
+                    flush_page_results()
                 if page_interrupt_signal is not None:
                     raise ExportInterrupted(page_interrupt_signal)
                 raise_if_stop_requested(stop_requested)
@@ -338,10 +355,9 @@ class FastmailExporter:
         emails: list[dict[str, Any]],
         exported_at: datetime,
         stop_requested: StopRequested,
-    ) -> list[MessageExportResult]:
-        results: list[MessageExportResult] = []
+    ) -> Iterator[MessageExportResult]:
         email_iter = iter(enumerate(emails))
-        pending: dict[Future[MessageExportResult], None] = {}
+        pending: dict[Future[MessageExportResult], int] = {}
 
         def submit_next(executor: ThreadPoolExecutor) -> bool:
             if stop_requested.requested:
@@ -350,17 +366,16 @@ class FastmailExporter:
                 index, email = next(email_iter)
             except StopIteration:
                 return False
-            pending[
-                executor.submit(
-                    self.export_email_result,
-                    output_dir,
-                    session,
-                    mailboxes,
-                    email,
-                    exported_at,
-                    index,
-                )
-            ] = None
+            future = executor.submit(
+                self.export_email_result,
+                output_dir,
+                session,
+                mailboxes,
+                email,
+                exported_at,
+                index,
+            )
+            pending[future] = index
             return True
 
         with ThreadPoolExecutor(max_workers=self.download_workers) as executor:
@@ -382,12 +397,14 @@ class FastmailExporter:
                         future.cancel()
                     continue
                 for future in done:
-                    pending.pop(future)
+                    index = pending.pop(future)
                     if future.cancelled():
+                        yield MessageExportResult(index=index, email_id="", accounted=False)
                         continue
                     try:
-                        results.append(future.result())
+                        yield future.result()
                     except KeyboardInterrupt as exc:
+                        yield MessageExportResult(index=index, email_id="", accounted=False)
                         interrupt_signal = "SIGINT"
                         interrupt_cause = exc
                         stop_requested.requested = True
@@ -398,9 +415,7 @@ class FastmailExporter:
                         submit_next(executor)
 
             if interrupt_signal is not None:
-                raise PageExportInterrupted(interrupt_signal, sorted(results, key=lambda result: result.index)) from interrupt_cause
-
-        return sorted(results, key=lambda result: result.index)
+                raise PageExportInterrupted(interrupt_signal, []) from interrupt_cause
 
     def wait_for_page_futures(
         self,
