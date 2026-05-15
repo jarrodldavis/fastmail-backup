@@ -18,7 +18,24 @@ def test_message_path_is_stable_and_partitioned(tmp_path: Path) -> None:
         "subject": "A subject",
     }
     path = message_path(tmp_path, email)
-    assert path == tmp_path / "mail" / "2025" / "02" / "2025-02-03T040506Z__abc_123__a-subject.eml"
+    assert path == tmp_path / "mail" / "2025" / "02" / "2025-02-03T040506Z__abc_123-31c1698c7707__a-subject.eml"
+
+
+def test_message_path_hashes_sanitized_ids_to_avoid_collisions(tmp_path: Path) -> None:
+    first = {
+        "id": "a/b",
+        "receivedAt": "2025-02-03T04:05:06Z",
+        "subject": "Same",
+    }
+    second = {
+        "id": "a_b",
+        "receivedAt": "2025-02-03T04:05:06Z",
+        "subject": "Same",
+    }
+
+    assert message_path(tmp_path, first) != message_path(tmp_path, second)
+    assert message_path(tmp_path, first).name == "2025-02-03T040506Z__a_b-c14cddc033f6__same.eml"
+    assert message_path(tmp_path, second).name == "2025-02-03T040506Z__a_b__same.eml"
 
 
 def test_message_path_uses_id_to_avoid_missing_date_subject_collisions(tmp_path: Path) -> None:

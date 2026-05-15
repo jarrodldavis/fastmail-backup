@@ -47,7 +47,11 @@ def safe_slug(value: str | None, max_length: int = 80) -> str:
 
 
 def safe_id(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", value)
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", value) or "id"
+    if safe == value:
+        return safe
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+    return f"{safe}-{digest}"
 
 
 def message_basename(email: dict[str, Any], exported_at: datetime | None = None) -> str:
