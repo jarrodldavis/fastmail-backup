@@ -26,6 +26,22 @@ FASTMAIL_API_TOKEN_1PASSWORD_FIELD=api token
 This runs `op item get "<item>" --reveal --fields "<field>"` and uses the
 revealed value as the API token.
 
+For Docker runs, you can keep the 1Password CLI on the host by using a
+1Password secret reference in `.env`:
+
+```sh
+FASTMAIL_API_TOKEN=op://Private/Fastmail/api token
+```
+
+Then run:
+
+```sh
+make export-op
+```
+
+That target runs `op run --env-file .env -- docker compose run ...` and forwards
+the resolved token into the container.
+
 Build the image:
 
 ```sh
