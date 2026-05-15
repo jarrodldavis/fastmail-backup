@@ -59,10 +59,9 @@ class EmailPageFetchError(RuntimeError):
 
 
 class FastmailExporter:
-    def __init__(self, client: Any, page_size: int = 100, batch_size: int = 50) -> None:
+    def __init__(self, client: Any, page_size: int = 100) -> None:
         self.client = client
         self.page_size = page_size
-        self.batch_size = batch_size
 
     def export(self, output_dir: Path) -> ExportSummary:
         started_at = utc_now()

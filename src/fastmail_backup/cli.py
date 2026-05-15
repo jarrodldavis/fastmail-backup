@@ -43,17 +43,9 @@ def export(
             help="Email/query page size.",
         ),
     ] = int(os.getenv("FASTMAIL_EXPORT_PAGE_SIZE", "100")),
-    batch_size: Annotated[
-        int,
-        typer.Option(
-            "--batch-size",
-            min=1,
-            help="Email/get batch size.",
-        ),
-    ] = int(os.getenv("FASTMAIL_EXPORT_BATCH_SIZE", "50")),
 ) -> None:
     """Export all Fastmail messages to .eml plus JSON metadata."""
-    config = ExportConfig(output=output, page_size=page_size, batch_size=batch_size, dry_run=dry_run)
+    config = ExportConfig(output=output, page_size=page_size, dry_run=dry_run)
 
     if config.dry_run:
         summary = build_dry_run_export(config.output)
@@ -67,7 +59,7 @@ def export(
         raise typer.BadParameter("FASTMAIL_API_TOKEN is required unless --dry-run is used.")
 
     client = FastmailJmapClient(token=token)
-    exporter = FastmailExporter(client=client, page_size=config.page_size, batch_size=config.batch_size)
+    exporter = FastmailExporter(client=client, page_size=config.page_size)
     summary = exporter.export(config.output)
     typer.echo(
         "Export complete: "

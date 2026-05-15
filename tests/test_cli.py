@@ -15,6 +15,12 @@ def test_export_cli_rejects_token_option(tmp_path) -> None:
     assert "No such option: --token" in result.output
 
 
+def test_export_cli_rejects_batch_size_option(tmp_path) -> None:
+    result = CliRunner().invoke(app, ["export", "--dry-run", "--batch-size", "50", "--output", str(tmp_path)])
+    assert result.exit_code != 0
+    assert "No such option: --batch-size" in result.output
+
+
 def test_export_cli_uses_fastmail_api_token_env(monkeypatch, tmp_path) -> None:
     seen = {}
 
@@ -23,8 +29,8 @@ def test_export_cli_uses_fastmail_api_token_env(monkeypatch, tmp_path) -> None:
             seen["token"] = token
 
     class FakeExporter:
-        def __init__(self, client, page_size: int, batch_size: int) -> None:
-            del client, page_size, batch_size
+        def __init__(self, client, page_size: int) -> None:
+            del client, page_size
 
         def export(self, output):
             from fastmail_backup.exporter import ExportSummary

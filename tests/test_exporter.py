@@ -55,7 +55,7 @@ def test_memo_record_preserves_standard_email_association_fields(tmp_path: Path)
 
 def test_exporter_records_size_mismatch_as_error(tmp_path: Path) -> None:
     client = MismatchClient()
-    summary = FastmailExporter(client, page_size=10, batch_size=10).export(tmp_path)
+    summary = FastmailExporter(client, page_size=10).export(tmp_path)
     assert summary.exported_messages == 0
     assert summary.failed_messages == 1
     assert "downloaded 5 bytes" in (tmp_path / "errors.ndjson").read_text()
@@ -63,7 +63,7 @@ def test_exporter_records_size_mismatch_as_error(tmp_path: Path) -> None:
 
 def test_exporter_records_not_found_and_exports_partial_batch(tmp_path: Path) -> None:
     client = PartialNotFoundClient()
-    summary = FastmailExporter(client, page_size=10, batch_size=10).export(tmp_path)
+    summary = FastmailExporter(client, page_size=10).export(tmp_path)
 
     assert summary.exported_messages == 1
     assert summary.failed_messages == 1
@@ -75,7 +75,7 @@ def test_exporter_records_not_found_and_exports_partial_batch(tmp_path: Path) ->
 
 def test_exporter_uses_combined_query_get_pages(tmp_path: Path) -> None:
     client = PagedClient(page_size=1)
-    summary = FastmailExporter(client, page_size=1, batch_size=10).export(tmp_path)
+    summary = FastmailExporter(client, page_size=1).export(tmp_path)
 
     assert summary.exported_messages == 2
     assert summary.failed_messages == 0
@@ -86,7 +86,7 @@ def test_exporter_uses_combined_query_get_pages(tmp_path: Path) -> None:
 
 def test_exporter_records_page_fetch_error_and_writes_partial_indexes(tmp_path: Path) -> None:
     client = FailingSecondPageClient(page_size=1)
-    summary = FastmailExporter(client, page_size=1, batch_size=10).export(tmp_path)
+    summary = FastmailExporter(client, page_size=1).export(tmp_path)
 
     assert summary.exported_messages == 1
     assert summary.failed_messages == 1
