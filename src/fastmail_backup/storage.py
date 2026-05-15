@@ -74,6 +74,23 @@ def write_json(path: Path, data: Any) -> None:
     atomic_write_text(path, payload)
 
 
+def atomic_write_bytes(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
+            temp_name = handle.name
+            handle.write(payload)
+        Path(temp_name).replace(path)
+    except Exception:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+        raise
+
+
 def write_ndjson(path: Path, rows: Iterable[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_name = None

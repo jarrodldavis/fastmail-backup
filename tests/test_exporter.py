@@ -153,6 +153,21 @@ def test_exporter_drains_in_flight_downloads_after_keyboard_interrupt(tmp_path: 
     assert '"signal": "SIGINT"' in errors
 
 
+def test_exporter_drains_in_flight_downloads_after_main_thread_keyboard_interrupt(tmp_path: Path) -> None:
+    client = CountingDelayedManyMessagesClient(message_count=4)
+    exporter = MainThreadInterruptExporter(client, page_size=4, download_workers=2)
+
+    summary = exporter.export(tmp_path)
+
+    assert summary.interrupted is True
+    assert summary.exported_messages == 2
+    assert client.download_count == 2
+    rows = [json.loads(line) for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+    assert [row["id"] for row in rows] == ["e0", "e1"]
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"signal": "SIGINT"' in errors
+
+
 def test_exporter_records_sigterm_and_writes_partial_indexes(tmp_path: Path) -> None:
     client = SigtermRequestingDownloadClient(page_size=2)
 
@@ -313,6 +328,29 @@ def test_exporter_redownloads_stale_sidecar_and_no_resume_always_downloads(tmp_p
     forced = FastmailExporter(client, page_size=2, download_workers=2, resume=False).export(tmp_path)
     assert forced.skipped_messages == 0
     assert client.download_count == 2
+
+
+def test_exporter_no_resume_preserves_existing_eml_when_atomic_replace_fails(monkeypatch, tmp_path: Path) -> None:
+    client = CountingClient(page_size=2)
+    FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+    path = next((tmp_path / "mail").rglob("*__a__*.eml"))
+    old_raw = path.read_bytes()
+
+    def failing_atomic_write_bytes(candidate: Path, raw: bytes) -> None:
+        if candidate == path:
+            raise OSError("replace failed")
+        candidate.write_bytes(raw)
+
+    monkeypatch.setattr("fastmail_backup.exporter.atomic_write_bytes", failing_atomic_write_bytes)
+    client.download_count = 0
+
+    summary = FastmailExporter(client, page_size=2, download_workers=2, resume=False).export(tmp_path)
+
+    assert summary.exported_messages == 1
+    assert summary.failed_messages == 1
+    assert client.download_count == 2
+    assert path.read_bytes() == old_raw
+    assert "replace failed" in (tmp_path / "errors.ndjson").read_text()
 
 
 def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
@@ -533,6 +571,19 @@ class DelayedManyMessagesClient(ManyMessagesClient):
                 self.active_downloads -= 1
 
 
+class CountingDelayedManyMessagesClient(ManyMessagesClient):
+    def __init__(self, message_count: int) -> None:
+        super().__init__(message_count)
+        self.download_count = 0
+        self.download_lock = threading.Lock()
+
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        with self.download_lock:
+            self.download_count += 1
+        time.sleep(0.03)
+        return super().download_blob(blob_id, media_type, name)
+
+
 class InterruptingDownloadClient(PagedClient):
     def __init__(self, page_size: int) -> None:
         super().__init__(page_size)
@@ -577,6 +628,21 @@ class RecordingExporter(FastmailExporter):
     def write_indexes(self, *args, **kwargs) -> None:
         self.checkpoint_writes.append(kwargs["checkpoint"])
         super().write_indexes(*args, **kwargs)
+
+
+class MainThreadInterruptExporter(FastmailExporter):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.interrupted_wait = False
+
+    def wait_for_page_futures(self, pending):
+        if not self.interrupted_wait:
+            self.interrupted_wait = True
+            deadline = time.monotonic() + 1
+            while self.client.download_count < 2 and time.monotonic() < deadline:
+                time.sleep(0.001)
+            raise KeyboardInterrupt
+        return super().wait_for_page_futures(pending)
 
 
 class SigtermAfterCheckpointExporter(RecordingExporter):

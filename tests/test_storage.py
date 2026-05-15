@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from fastmail_backup.storage import message_path, safe_slug, write_json, write_ndjson
+from fastmail_backup.storage import atomic_write_bytes, message_path, safe_slug, write_json, write_ndjson
 
 
 def test_safe_slug_handles_empty_and_symbols() -> None:
@@ -42,6 +42,36 @@ def test_write_json_replaces_destination_atomically(tmp_path: Path) -> None:
     write_json(path, {"version": 2})
 
     assert '"version": 2' in path.read_text()
+
+
+def test_atomic_write_bytes_replaces_destination_atomically(tmp_path: Path) -> None:
+    path = tmp_path / "message.eml"
+    atomic_write_bytes(path, b"old")
+
+    atomic_write_bytes(path, b"new")
+
+    assert path.read_bytes() == b"new"
+
+
+def test_atomic_write_bytes_keeps_previous_file_on_replace_failure(monkeypatch, tmp_path: Path) -> None:
+    path = tmp_path / "message.eml"
+    atomic_write_bytes(path, b"old")
+    before = {item.name for item in tmp_path.iterdir()}
+
+    original_replace = Path.replace
+
+    def failing_replace(self: Path, target: Path) -> Path:
+        if target == path:
+            raise OSError("replace failed")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+
+    with pytest.raises(OSError):
+        atomic_write_bytes(path, b"new")
+
+    assert path.read_bytes() == b"old"
+    assert {item.name for item in tmp_path.iterdir()} == before
 
 
 def test_write_json_keeps_previous_file_on_serialization_failure(tmp_path: Path) -> None:

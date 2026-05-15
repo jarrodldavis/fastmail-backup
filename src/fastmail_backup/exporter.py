@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .jmap import JmapSession
-from .storage import message_path, sha256_bytes, utc_now, write_json, write_ndjson
+from .storage import atomic_write_bytes, message_path, sha256_bytes, utc_now, write_json, write_ndjson
 
 EMAIL_PROPERTIES = [
     "id",
@@ -369,9 +369,20 @@ class FastmailExporter:
             interrupt_signal = None
             interrupt_cause: BaseException | None = None
             while pending:
-                done, _not_done = wait(pending, return_when=FIRST_COMPLETED)
+                try:
+                    done, _not_done = self.wait_for_page_futures(pending)
+                except KeyboardInterrupt as exc:
+                    interrupt_signal = "SIGINT"
+                    interrupt_cause = exc
+                    stop_requested.requested = True
+                    stop_requested.signal_name = "SIGINT"
+                    for future in pending:
+                        future.cancel()
+                    continue
                 for future in done:
                     pending.pop(future)
+                    if future.cancelled():
+                        continue
                     try:
                         results.append(future.result())
                     except KeyboardInterrupt as exc:
@@ -379,6 +390,8 @@ class FastmailExporter:
                         interrupt_cause = exc
                         stop_requested.requested = True
                         stop_requested.signal_name = "SIGINT"
+                        for pending_future in pending:
+                            pending_future.cancel()
                     if interrupt_signal is None:
                         submit_next(executor)
 
@@ -386,6 +399,12 @@ class FastmailExporter:
                 raise PageExportInterrupted(interrupt_signal, sorted(results, key=lambda result: result.index)) from interrupt_cause
 
         return sorted(results, key=lambda result: result.index)
+
+    def wait_for_page_futures(
+        self,
+        pending: dict[Future[MessageExportResult], None],
+    ) -> tuple[set[Future[MessageExportResult]], set[Future[MessageExportResult]]]:
+        return wait(pending, return_when=FIRST_COMPLETED)
 
     def export_email_result(
         self,
@@ -506,7 +525,7 @@ class FastmailExporter:
         expected_size = email.get("size")
         if expected_size is not None and len(raw) != expected_size:
             raise ValueError(f"downloaded {len(raw)} bytes but JMAP size is {expected_size}")
-        path.write_bytes(raw)
+        atomic_write_bytes(path, raw)
 
         sidecar_path = path.with_suffix(".json")
         record = build_message_record(
