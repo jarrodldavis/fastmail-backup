@@ -9,6 +9,7 @@ import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import quote
 
 
 MISSING_EMAIL_DATE = datetime(1970, 1, 1, tzinfo=UTC)
@@ -47,11 +48,7 @@ def safe_slug(value: str | None, max_length: int = 80) -> str:
 
 
 def safe_id(value: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", value) or "id"
-    if safe == value:
-        return safe
-    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
-    return f"{safe}-{digest}"
+    return quote(value, safe="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") or "id"
 
 
 def message_basename(email: dict[str, Any], exported_at: datetime | None = None) -> str:

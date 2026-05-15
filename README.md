@@ -109,13 +109,15 @@ mailboxes.json
 messages.ndjson
 threads.ndjson
 errors.ndjson
-mail/YYYY/MM/YYYY-MM-DDTHHMMSSZ__<emailId>__<slug>.eml
-mail/YYYY/MM/YYYY-MM-DDTHHMMSSZ__<emailId>__<slug>.json
+mail/YYYY/MM/YYYY-MM-DDTHHMMSSZ__<encodedEmailId>__<slug>.eml
+mail/YYYY/MM/YYYY-MM-DDTHHMMSSZ__<encodedEmailId>__<slug>.json
 ```
 
 The `.eml` files are the exact raw RFC 5322 blobs returned by JMAP. Sidecar JSON
 is authoritative for labels, mailbox ids, keywords, pin status, snooze status,
 memo status, hashes, and export audit metadata.
+JMAP email ids are percent-encoded in filenames so distinct ids cannot collapse
+to the same path.
 
 ## Fastmail Feature Notes
 
