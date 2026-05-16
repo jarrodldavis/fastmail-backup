@@ -128,6 +128,17 @@ def test_export_cli_requires_complete_1password_lookup(monkeypatch, tmp_path) ->
     assert "must be set together" in result.output
 
 
+def test_export_cli_requires_configured_api_token(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("FASTMAIL_API_TOKEN", raising=False)
+    monkeypatch.delenv("FASTMAIL_API_TOKEN_1PASSWORD_ITEM", raising=False)
+    monkeypatch.delenv("FASTMAIL_API_TOKEN_1PASSWORD_FIELD", raising=False)
+
+    result = CliRunner().invoke(app, ["export", "--output", str(tmp_path)])
+
+    assert result.exit_code != 0
+    assert "FASTMAIL_API_TOKEN is required" in result.output
+
+
 def test_export_cli_passes_performance_options(monkeypatch, tmp_path) -> None:
     seen = {}
 

@@ -1,6 +1,5 @@
 import os
 import subprocess
-from getpass import getpass
 from pathlib import Path
 from typing import Annotated
 
@@ -120,8 +119,7 @@ def resolve_api_token() -> str | None:
             raise typer.BadParameter(f"{OP_ITEM_ENV} and {OP_FIELD_ENV} must be set together.")
         return read_1password_field(op_item, op_field)
 
-    prompted = getpass("Fastmail API token: ")
-    return prompted or None
+    return None
 
 
 def read_1password_field(item_name: str, field_name: str) -> str:
