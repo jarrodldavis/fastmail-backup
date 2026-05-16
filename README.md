@@ -15,17 +15,6 @@ Put your Fastmail API token in `.env`:
 FASTMAIL_API_TOKEN=fmu1-...
 ```
 
-Alternatively, if the 1Password CLI is available in the execution environment,
-configure a lookup instead:
-
-```sh
-FASTMAIL_API_TOKEN_1PASSWORD_ITEM=Fastmail
-FASTMAIL_API_TOKEN_1PASSWORD_FIELD=api token
-```
-
-This runs `op item get "<item>" --reveal --fields "<field>"` and uses the
-revealed value as the API token.
-
 For Docker runs, you can keep the 1Password CLI on the host by using a
 1Password secret reference in `.env`:
 
