@@ -43,9 +43,15 @@ class FastmailJmapClient:
         self._session: JmapSession | None = None
 
     @property
-    def headers(self) -> dict[str, str]:
+    def auth_headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self.token}",
+        }
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {
+            **self.auth_headers,
             "Accept": "application/json",
         }
 
@@ -125,7 +131,7 @@ class FastmailJmapClient:
         response = self._request_with_retries(
             "GET",
             url,
-            headers=self.headers,
+            headers={**self.auth_headers, "Accept": media_type},
         )
         return response.content
 

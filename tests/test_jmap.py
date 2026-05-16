@@ -18,9 +18,11 @@ def test_expand_download_url_quotes_values() -> None:
 
 def test_client_auth_headers_and_method_call() -> None:
     seen_auth = []
+    seen_accept = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_auth.append(request.headers.get("Authorization"))
+        seen_accept.append(request.headers.get("Accept"))
         if request.url.path.endswith("/session"):
             return httpx.Response(
                 200,
@@ -53,6 +55,7 @@ def test_client_auth_headers_and_method_call() -> None:
     result = client.call("Mailbox/get", {"accountId": "acc1", "ids": None}, "mailboxes")
     assert result["list"][0]["id"] == "inbox"
     assert seen_auth == ["Bearer secret", "Bearer secret"]
+    assert seen_accept == ["application/json", "application/json"]
 
 
 def test_call_many_matches_responses_by_method_call_id() -> None:
@@ -96,9 +99,11 @@ def test_call_many_matches_responses_by_method_call_id() -> None:
 
 def test_download_blob_uses_primary_http_client() -> None:
     seen_paths = []
+    seen_accept = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_paths.append(request.url.path)
+        seen_accept.append(request.headers.get("Accept"))
         if request.url.path.endswith("/session"):
             return session_response()
         return httpx.Response(200, content=b"raw")
@@ -111,6 +116,7 @@ def test_download_blob_uses_primary_http_client() -> None:
 
     assert client.download_blob("blob", "message/rfc822", "a.eml") == b"raw"
     assert seen_paths == ["/jmap/session", "/acc1/blob/a.eml"]
+    assert seen_accept == ["application/json", "message/rfc822"]
 
 
 def test_close_closes_owned_http_client() -> None:
