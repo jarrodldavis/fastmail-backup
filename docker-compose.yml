@@ -17,3 +17,19 @@ services:
     volumes:
       - ./export:/export
     working_dir: /app
+
+  profile:
+    build:
+      context: .
+      target: profile
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./export:/export
+    working_dir: /app
+    entrypoint: ["py-spy"]
+    cap_add:
+      - SYS_PTRACE
+    security_opt:
+      - seccomp:unconfined

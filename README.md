@@ -81,6 +81,26 @@ The page size is capped automatically when the JMAP session advertises a lower
 `maxObjectsInGet` limit. Checkpoints are written every 1000 attempted messages
 by default; use `--checkpoint-interval 0` to disable periodic checkpoints.
 
+## Profiling
+
+Profiling is optional and uses a separate Docker target with `py-spy`; the
+normal runtime image does not include profiling tools. To capture a flamegraph
+while running the export:
+
+```sh
+make profile
+```
+
+For 1Password-backed runs:
+
+```sh
+make profile-op
+```
+
+Flamegraphs are written to `export/profiles/<timestamp>.svg`. Profiling runs use
+the same export command and write the same root indexes and `runs/<runId>/`
+metadata as normal runs.
+
 ## Tests
 
 ```sh
@@ -116,6 +136,8 @@ to the same path.
 The root manifest and NDJSON files are the latest export view. Timestamped
 `runs/<runId>/` directories keep lightweight per-run manifest and error history
 without duplicating the large message and thread indexes.
+Manifests include aggregate `metrics` for page fetches, resume checks, blob
+downloads, file writes, checkpoint writes, and downloaded bytes.
 
 ## Fastmail Feature Notes
 

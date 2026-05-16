@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import signal
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -80,6 +81,28 @@ class StopRequested:
     signal_name: str | None = None
 
 
+class ExportMetrics:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = defaultdict(int)
+        self._seconds: dict[str, float] = defaultdict(float)
+
+    def count(self, name: str, amount: int = 1) -> None:
+        with self._lock:
+            self._counts[name] += amount
+
+    def seconds(self, name: str, elapsed: float) -> None:
+        with self._lock:
+            self._seconds[name] += elapsed
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "counts": dict(sorted(self._counts.items())),
+                "seconds": {key: round(value, 6) for key, value in sorted(self._seconds.items())},
+            }
+
+
 class EmailPageFetchError(RuntimeError):
     def __init__(self, position: int, cause: Exception) -> None:
         self.position = position
@@ -116,8 +139,10 @@ class FastmailExporter:
         self.download_workers = max(1, download_workers)
         self.resume = resume
         self.checkpoint_interval = checkpoint_interval
+        self.metrics = ExportMetrics()
 
     def export(self, output_dir: Path) -> ExportSummary:
+        self.metrics = ExportMetrics()
         started_at = utc_now()
         run_id = run_id_from_datetime(started_at)
         run_dir = output_dir / "runs" / run_id
@@ -183,6 +208,7 @@ class FastmailExporter:
                                 skipped=skipped_messages,
                                 failures=len(errors),
                                 elapsed_seconds=time.monotonic() - started_monotonic,
+                                downloaded_bytes=self.metrics.snapshot()["counts"].get("downloaded_bytes", 0),
                             )
                         )
                     if self.should_checkpoint(attempted_messages):
@@ -330,6 +356,7 @@ class FastmailExporter:
             ]
             if before_page_fetch is not None:
                 before_page_fetch()
+            page_fetch_started = time.monotonic()
             try:
                 responses = self.client.call_many(method_calls)
                 _query_name, query_result = responses[query_call_id]
@@ -338,7 +365,11 @@ class FastmailExporter:
                 emails_by_id = {email["id"]: email for email in get_result.get("list", [])}
                 ordered_emails = [emails_by_id[email_id] for email_id in page_ids if email_id in emails_by_id]
             except Exception as exc:  # noqa: BLE001
+                self.metrics.count("jmap_page_fetch_failures")
                 raise EmailPageFetchError(position=position, cause=exc) from exc
+            finally:
+                self.metrics.count("jmap_page_fetches")
+                self.metrics.seconds("jmap_page_fetch", time.monotonic() - page_fetch_started)
             if page_ids:
                 yield EmailGetResult(
                     position=position,
@@ -450,14 +481,24 @@ class FastmailExporter:
     ) -> MessageExportResult:
         try:
             if self.resume:
+                resume_validation_started = time.monotonic()
                 record = self.load_existing_record(output_dir, email, exported_at)
+                self.metrics.seconds("resume_validation", time.monotonic() - resume_validation_started)
                 if record is not None:
+                    self.metrics.count("resume_hits")
+                    refresh_started = time.monotonic()
                     refreshed = self.refresh_existing_record(email, mailboxes, record, exported_at)
+                    self.metrics.seconds("resume_refresh", time.monotonic() - refresh_started)
+                    sidecar_write_started = time.monotonic()
                     write_json(Path(refreshed["export"]["sidecar_path"]), refreshed)
+                    self.metrics.seconds("sidecar_write", time.monotonic() - sidecar_write_started)
+                    self.metrics.count("skipped_messages")
                     return MessageExportResult(index=index, email_id=email["id"], record=refreshed, skipped=True)
+                self.metrics.count("resume_misses")
             record = self.export_email(output_dir, session, mailboxes, email, exported_at)
             return MessageExportResult(index=index, email_id=email["id"], record=record)
         except Exception as exc:  # noqa: BLE001
+            self.metrics.count("message_errors")
             return MessageExportResult(
                 index=index,
                 email_id=email.get("id", ""),
@@ -557,13 +598,24 @@ class FastmailExporter:
     ) -> dict[str, Any]:
         path = message_path(output_dir, email, exported_at)
         path.parent.mkdir(parents=True, exist_ok=True)
-        raw = self.client.download_blob(email["blobId"], "message/rfc822", f"{email['id']}.eml")
+        download_started = time.monotonic()
+        try:
+            raw = self.client.download_blob(email["blobId"], "message/rfc822", f"{email['id']}.eml")
+        finally:
+            self.metrics.seconds("blob_download", time.monotonic() - download_started)
         expected_size = email.get("size")
         if expected_size is not None and len(raw) != expected_size:
             raise ValueError(f"downloaded {len(raw)} bytes but JMAP size is {expected_size}")
-        atomic_write_bytes(path, raw)
+        self.metrics.count("downloaded_messages")
+        self.metrics.count("downloaded_bytes", len(raw))
+        raw_write_started = time.monotonic()
+        try:
+            atomic_write_bytes(path, raw)
+        finally:
+            self.metrics.seconds("raw_write", time.monotonic() - raw_write_started)
 
         sidecar_path = path.with_suffix(".json")
+        record_build_started = time.monotonic()
         record = build_message_record(
             email=email,
             mailboxes=mailboxes,
@@ -572,7 +624,12 @@ class FastmailExporter:
             raw=raw,
             exported_at=exported_at,
         )
-        write_json(sidecar_path, record)
+        self.metrics.seconds("record_build", time.monotonic() - record_build_started)
+        sidecar_write_started = time.monotonic()
+        try:
+            write_json(sidecar_path, record)
+        finally:
+            self.metrics.seconds("sidecar_write", time.monotonic() - sidecar_write_started)
         return record
 
     def write_indexes(
@@ -592,6 +649,21 @@ class FastmailExporter:
         elapsed_seconds: float = 0.0,
     ) -> None:
         finished_at = utc_now()
+        index_write_started = time.monotonic()
+        write_json(output_dir / "mailboxes.json", mailboxes)
+        write_ndjson(output_dir / "messages.ndjson", records)
+        write_ndjson(output_dir / "threads.ndjson", build_thread_rows(thread_rows))
+        write_ndjson(output_dir / "errors.ndjson", errors)
+        write_ndjson(output_dir / "runs" / run_id / "errors.ndjson", errors)
+        elapsed_index_write = time.monotonic() - index_write_started
+        self.metrics.count("index_writes")
+        self.metrics.seconds("index_write", elapsed_index_write)
+        if checkpoint:
+            self.metrics.count("checkpoint_writes")
+            self.metrics.seconds("checkpoint_write", elapsed_index_write)
+        else:
+            self.metrics.count("final_index_writes")
+            self.metrics.seconds("final_index_write", elapsed_index_write)
         manifest = {
             "export_version": 1,
             "run_id": run_id,
@@ -610,12 +682,8 @@ class FastmailExporter:
             "download_workers": self.download_workers,
             "elapsed_seconds": round(elapsed_seconds, 3),
             "messages_per_second": round(messages_per_second(attempted_messages - skipped_messages, elapsed_seconds), 3),
+            "metrics": self.metrics.snapshot(),
         }
-        write_json(output_dir / "mailboxes.json", mailboxes)
-        write_ndjson(output_dir / "messages.ndjson", records)
-        write_ndjson(output_dir / "threads.ndjson", build_thread_rows(thread_rows))
-        write_ndjson(output_dir / "errors.ndjson", errors)
-        write_ndjson(output_dir / "runs" / run_id / "errors.ndjson", errors)
         write_json(output_dir / "runs" / run_id / "manifest.json", manifest)
         write_json(output_dir / "manifest.json", manifest)
 
@@ -720,6 +788,7 @@ def format_export_progress(
     skipped: int,
     failures: int,
     elapsed_seconds: float,
+    downloaded_bytes: int = 0,
 ) -> str:
     measured_messages = max(attempted - skipped, 0)
     rate = messages_per_second(measured_messages, elapsed_seconds)
@@ -728,10 +797,13 @@ def format_export_progress(
         remaining = max(total - attempted, 0)
         eta = format_duration(remaining / rate)
     downloaded = max(records - skipped, 0)
+    byte_rate = ""
+    if downloaded_bytes > 0 and elapsed_seconds > 0:
+        byte_rate = f", {downloaded_bytes / elapsed_seconds / 1_000_000:.2f} MB/s"
     return (
         f"Exported {records}/{format_total(total)} messages, "
         f"{downloaded} downloaded, {skipped} skipped, {failures} failures, "
-        f"{rate:.2f} msg/s, elapsed {format_duration(elapsed_seconds)}, eta {eta}"
+        f"{rate:.2f} msg/s{byte_rate}, elapsed {format_duration(elapsed_seconds)}, eta {eta}"
     )
 
 

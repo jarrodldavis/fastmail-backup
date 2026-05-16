@@ -67,6 +67,19 @@ def test_exporter_records_size_mismatch_as_error(tmp_path: Path) -> None:
     assert "downloaded 5 bytes" in (tmp_path / "errors.ndjson").read_text()
 
 
+def test_exporter_records_failed_blob_download_timing(tmp_path: Path) -> None:
+    client = FailingDownloadClient()
+    summary = FastmailExporter(client, page_size=10).export(tmp_path)
+
+    assert summary.exported_messages == 0
+    assert summary.failed_messages == 1
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["metrics"]["seconds"]["blob_download"] > 0
+    assert manifest["metrics"]["counts"].get("downloaded_messages", 0) == 0
+    assert manifest["metrics"]["counts"].get("downloaded_bytes", 0) == 0
+    assert "download failed" in (tmp_path / "errors.ndjson").read_text()
+
+
 def test_exporter_records_not_found_and_exports_partial_batch(tmp_path: Path) -> None:
     client = PartialNotFoundClient()
     summary = FastmailExporter(client, page_size=10).export(tmp_path)
@@ -268,6 +281,11 @@ def test_exporter_checkpoints_indexes_before_final_write(tmp_path: Path) -> None
     assert manifest["download_workers"] == 8
     assert manifest["elapsed_seconds"] >= 0
     assert manifest["messages_per_second"] >= 0
+    assert manifest["metrics"]["counts"]["checkpoint_writes"] == 1
+    assert manifest["metrics"]["counts"]["final_index_writes"] == 1
+    assert manifest["metrics"]["counts"]["index_writes"] == 2
+    assert manifest["metrics"]["seconds"]["checkpoint_write"] >= 0
+    assert manifest["metrics"]["seconds"]["final_index_write"] >= 0
     run_manifest = json.loads((summary.run_dir / "manifest.json").read_text())
     assert run_manifest["checkpoint"] is False
     assert run_manifest["run_id"] == summary.run_id
@@ -420,6 +438,13 @@ def test_exporter_resumes_valid_existing_message_without_download(tmp_path: Path
     first = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
     assert first.exported_messages == 2
     assert client.download_count == 2
+    first_manifest = json.loads((tmp_path / "manifest.json").read_text())
+    expected_bytes = sum(len(message["_raw"]) for message in client.messages)
+    assert first_manifest["metrics"]["counts"]["downloaded_messages"] == 2
+    assert first_manifest["metrics"]["counts"]["downloaded_bytes"] == expected_bytes
+    assert first_manifest["metrics"]["seconds"]["blob_download"] >= 0
+    assert first_manifest["metrics"]["seconds"]["raw_write"] >= 0
+    assert first_manifest["metrics"]["seconds"]["sidecar_write"] >= 0
 
     client.download_count = 0
     second = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
@@ -431,6 +456,12 @@ def test_exporter_resumes_valid_existing_message_without_download(tmp_path: Path
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["skipped_messages"] == 2
     assert manifest["messages_per_second"] == 0
+    assert manifest["metrics"]["counts"]["resume_hits"] == 2
+    assert manifest["metrics"]["counts"]["skipped_messages"] == 2
+    assert manifest["metrics"]["counts"].get("downloaded_messages", 0) == 0
+    assert manifest["metrics"]["counts"].get("downloaded_bytes", 0) == 0
+    assert manifest["metrics"]["seconds"]["resume_validation"] >= 0
+    assert manifest["metrics"]["seconds"]["resume_refresh"] >= 0
 
 
 def test_exporter_refreshes_metadata_when_resuming_existing_message(tmp_path: Path) -> None:
@@ -540,6 +571,8 @@ def test_exporter_no_resume_preserves_existing_eml_when_atomic_replace_fails(mon
     assert summary.failed_messages == 1
     assert client.download_count == 2
     assert path.read_bytes() == old_raw
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["metrics"]["seconds"]["raw_write"] > 0
     assert "replace failed" in (tmp_path / "errors.ndjson").read_text()
 
 
@@ -570,10 +603,12 @@ class MismatchClient:
 
     def call_many(self, method_calls: list[list], using=None) -> dict:
         del using
+        query_arguments = method_calls[0][1]
         query_call_id = method_calls[0][2]
         get_call_id = method_calls[1][2]
+        page_ids = [] if "anchor" in query_arguments else ["e1"]
         return {
-            query_call_id: ("Email/query", {"ids": ["e1"], "total": 1}),
+            query_call_id: ("Email/query", {"ids": page_ids, "total": 1}),
             get_call_id: (
                 "Email/get",
                 {
@@ -589,6 +624,8 @@ class MismatchClient:
                             "subject": "Mismatch",
                         }
                     ]
+                    if page_ids
+                    else []
                 },
             ),
         }
@@ -596,6 +633,13 @@ class MismatchClient:
     def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
         del blob_id, media_type, name
         return b"wrong"
+
+
+class FailingDownloadClient(MismatchClient):
+    def download_blob(self, blob_id: str, media_type: str, name: str) -> bytes:
+        del blob_id, media_type, name
+        time.sleep(0.001)
+        raise RuntimeError("download failed")
 
 
 class PartialNotFoundClient:
@@ -620,10 +664,12 @@ class PartialNotFoundClient:
 
     def call_many(self, method_calls: list[list], using=None) -> dict:
         del using
+        query_arguments = method_calls[0][1]
         query_call_id = method_calls[0][2]
         get_call_id = method_calls[1][2]
+        page_ids = [] if "anchor" in query_arguments else ["ok", "missing"]
         return {
-            query_call_id: ("Email/query", {"ids": ["ok", "missing"], "total": 2}),
+            query_call_id: ("Email/query", {"ids": page_ids, "total": 2}),
             get_call_id: (
                 "Email/get",
                 {
@@ -638,8 +684,10 @@ class PartialNotFoundClient:
                             "receivedAt": "2025-01-01T00:00:00Z",
                             "subject": "OK",
                         }
-                    ],
-                    "notFound": ["missing"],
+                    ]
+                    if page_ids
+                    else [],
+                    "notFound": ["missing"] if page_ids else [],
                 },
             ),
         }
@@ -772,13 +820,19 @@ class OutOfOrderGetClient(PagedClient):
 
     def call_many(self, method_calls: list[list], using=None) -> dict:
         del using
+        query_arguments = method_calls[0][1]
         query_call_id = method_calls[0][2]
         get_call_id = method_calls[1][2]
-        ids = ["a", "missing", "b", "c"] if self.include_missing else ["a", "b", "c"]
+        if "anchor" in query_arguments:
+            ids = []
+        elif self.include_missing:
+            ids = ["a", "missing", "b", "c"]
+        else:
+            ids = ["a", "b", "c"]
         by_id = {message["id"]: message for message in self.messages}
-        get_list = [by_id[email_id] for email_id in ["c", "a", "b"]]
+        get_list = [by_id[email_id] for email_id in ["c", "a", "b"] if email_id in ids]
         get_result = {"list": get_list}
-        if self.include_missing:
+        if self.include_missing and ids:
             get_result["notFound"] = ["missing"]
         return {
             query_call_id: ("Email/query", {"ids": ids, "total": len(ids)}),

@@ -25,4 +25,8 @@ COPY tests ./tests
 
 RUN python -m pip install ".[dev]"
 
+FROM base AS profile
+
+RUN python -m pip install "py-spy>=0.3,<0.5"
+
 FROM base AS runtime
