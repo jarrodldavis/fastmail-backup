@@ -334,7 +334,7 @@ class FastmailExporter:
                 "sort": [{"property": "receivedAt", "isAscending": True}],
             }
             if anchor is None:
-                query_arguments["position"] = 0
+                query_arguments["position"] = position
             else:
                 query_arguments["anchor"] = anchor
                 query_arguments["anchorOffset"] = 1
@@ -379,7 +379,12 @@ class FastmailExporter:
                     count=len(page_ids),
                     total=query_result.get("total"),
                 )
-                anchor = page_ids[-1]
+                anchor = ordered_emails[-1]["id"] if ordered_emails else None
+                if anchor is None:
+                    raise EmailPageFetchError(
+                        position=position,
+                        cause=RuntimeError("Email/get returned no anchorable messages for a non-empty page"),
+                    )
             position += len(page_ids)
             if not page_ids:
                 break

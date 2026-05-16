@@ -92,6 +92,37 @@ def test_exporter_records_not_found_and_exports_partial_batch(tmp_path: Path) ->
     assert '"reason": "notFound"' in errors
 
 
+def test_exporter_anchors_after_last_returned_email_when_page_ends_with_not_found(tmp_path: Path) -> None:
+    client = LastIdNotFoundClient()
+    summary = FastmailExporter(client, page_size=2).export(tmp_path)
+
+    assert summary.exported_messages == 2
+    assert summary.failed_messages == 1
+    assert summary.interrupted is False
+    assert client.call_many_queries == [
+        {"position": 0, "anchor": None, "anchorOffset": None},
+        {"position": None, "anchor": "a", "anchorOffset": 1},
+        {"position": None, "anchor": "c", "anchorOffset": 1},
+    ]
+    ids = [json.loads(line)["id"] for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+    assert ids == ["a", "c"]
+    assert '"id": "deleted"' in (tmp_path / "errors.ndjson").read_text()
+
+
+def test_exporter_marks_all_not_found_page_incomplete(tmp_path: Path) -> None:
+    client = AllNotFoundPageClient()
+    summary = FastmailExporter(client, page_size=2).export(tmp_path)
+
+    assert summary.exported_messages == 0
+    assert summary.interrupted is True
+    assert client.call_many_queries == [{"position": 0, "anchor": None, "anchorOffset": None}]
+    errors = (tmp_path / "errors.ndjson").read_text()
+    assert '"id": "deleted-a"' in errors
+    assert '"id": "deleted-b"' in errors
+    assert '"stage": "Email/query+Email/get"' in errors
+    assert "no anchorable messages" in errors
+
+
 def test_exporter_uses_combined_query_get_pages(tmp_path: Path) -> None:
     client = PagedClient(page_size=1)
     summary = FastmailExporter(client, page_size=1).export(tmp_path)
@@ -787,6 +818,67 @@ class FailingSecondPageClient(PagedClient):
         if method_calls[0][1].get("anchor") == "a":
             raise RuntimeError("page exploded")
         return super().call_many(method_calls, using)
+
+
+class LastIdNotFoundClient(PagedClient):
+    def __init__(self) -> None:
+        super().__init__(page_size=2)
+        self.messages = [
+            sample_test_email("a", "b-a", "t1", b"Message-ID: <a@example.com>\r\nSubject: A\r\n\r\nA\r\n"),
+            sample_test_email("c", "b-c", "t3", b"Message-ID: <c@example.com>\r\nSubject: C\r\n\r\nC\r\n"),
+        ]
+
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        del using
+        query_arguments = method_calls[0][1]
+        query_call_id = method_calls[0][2]
+        get_call_id = method_calls[1][2]
+        self.call_many_queries.append(
+            {
+                "position": query_arguments.get("position"),
+                "anchor": query_arguments.get("anchor"),
+                "anchorOffset": query_arguments.get("anchorOffset"),
+            }
+        )
+        by_id = {message["id"]: message for message in self.messages}
+        if query_arguments.get("anchor") == "deleted":
+            raise RuntimeError("anchorNotFound")
+        if query_arguments.get("anchor") == "a":
+            ids = ["c"]
+        elif query_arguments.get("anchor") == "c":
+            ids = []
+        else:
+            ids = ["a", "deleted"]
+        get_result = {"list": [by_id[email_id] for email_id in ids if email_id in by_id]}
+        if "deleted" in ids:
+            get_result["notFound"] = ["deleted"]
+        return {
+            query_call_id: ("Email/query", {"ids": ids, "total": 3}),
+            get_call_id: ("Email/get", get_result),
+        }
+
+
+class AllNotFoundPageClient(PagedClient):
+    def __init__(self) -> None:
+        super().__init__(page_size=2)
+        self.messages = []
+
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        del using
+        query_arguments = method_calls[0][1]
+        query_call_id = method_calls[0][2]
+        get_call_id = method_calls[1][2]
+        self.call_many_queries.append(
+            {
+                "position": query_arguments.get("position"),
+                "anchor": query_arguments.get("anchor"),
+                "anchorOffset": query_arguments.get("anchorOffset"),
+            }
+        )
+        return {
+            query_call_id: ("Email/query", {"ids": ["deleted-a", "deleted-b"], "total": 2}),
+            get_call_id: ("Email/get", {"list": [], "notFound": ["deleted-a", "deleted-b"]}),
+        }
 
 
 class ManyMessagesClient(PagedClient):
