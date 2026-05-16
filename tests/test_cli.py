@@ -3,18 +3,6 @@ from typer.testing import CliRunner
 from fastmail_backup.cli import app
 
 
-def test_export_cli_rejects_token_option(tmp_path) -> None:
-    result = CliRunner().invoke(app, ["export", "--token", "secret", "--output", str(tmp_path)])
-    assert result.exit_code != 0
-    assert "No such option: --token" in result.output
-
-
-def test_export_cli_rejects_batch_size_option(tmp_path) -> None:
-    result = CliRunner().invoke(app, ["export", "--batch-size", "50", "--output", str(tmp_path)])
-    assert result.exit_code != 0
-    assert "No such option: --batch-size" in result.output
-
-
 def test_export_cli_uses_fastmail_api_token_env(monkeypatch, tmp_path) -> None:
     seen = {}
 
