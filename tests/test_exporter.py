@@ -89,6 +89,7 @@ def test_exporter_uses_combined_query_get_pages(tmp_path: Path) -> None:
     assert client.call_many_queries == [
         {"position": 0, "anchor": None, "anchorOffset": None},
         {"position": None, "anchor": "a", "anchorOffset": 1},
+        {"position": None, "anchor": "b", "anchorOffset": 1},
     ]
     assert client.single_email_query_calls == 0
     assert len(list((tmp_path / "mail").rglob("*.eml"))) == 2
@@ -339,6 +340,21 @@ def test_exporter_honors_sigterm_before_next_page_fetch(tmp_path: Path) -> None:
 
 def test_exporter_uses_anchor_paging_when_mailbox_moves(tmp_path: Path) -> None:
     client = MovingMailboxClient()
+
+    summary = FastmailExporter(client, page_size=2).export(tmp_path)
+
+    assert summary.exported_messages == 4
+    rows = [json.loads(line) for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
+    assert [row["id"] for row in rows] == ["a", "b", "c", "d"]
+    assert client.call_many_queries == [
+        {"position": 0, "anchor": None, "anchorOffset": None},
+        {"position": None, "anchor": "b", "anchorOffset": 1},
+        {"position": None, "anchor": "d", "anchorOffset": 1},
+    ]
+
+
+def test_exporter_does_not_stop_anchor_paging_when_total_shrinks(tmp_path: Path) -> None:
+    client = ShrinkingTotalClient()
 
     summary = FastmailExporter(client, page_size=2).export(tmp_path)
 
@@ -806,6 +822,26 @@ class MovingMailboxClient(PagedClient):
             if self.messages[0]["id"] != "new":
                 self.messages.insert(0, inserted)
         return super().call_many(method_calls, using)
+
+
+class ShrinkingTotalClient(PagedClient):
+    def __init__(self) -> None:
+        super().__init__(page_size=2)
+        self.messages = [
+            sample_test_email("a", "b-a", "t1", b"Message-ID: <a@example.com>\r\nSubject: A\r\n\r\nA\r\n"),
+            sample_test_email("b", "b-b", "t2", b"Message-ID: <b@example.com>\r\nSubject: B\r\n\r\nB\r\n"),
+            sample_test_email("c", "b-c", "t3", b"Message-ID: <c@example.com>\r\nSubject: C\r\n\r\nC\r\n"),
+            sample_test_email("d", "b-d", "t4", b"Message-ID: <d@example.com>\r\nSubject: D\r\n\r\nD\r\n"),
+        ]
+
+    def call_many(self, method_calls: list[list], using=None) -> dict:
+        responses = super().call_many(method_calls, using)
+        query_arguments = method_calls[0][1]
+        if query_arguments.get("anchor") == "b":
+            query_call_id = method_calls[0][2]
+            query_name, query_result = responses[query_call_id]
+            responses[query_call_id] = (query_name, {**query_result, "total": 2})
+        return responses
 
 
 class AnchorNotFoundClient(PagedClient):

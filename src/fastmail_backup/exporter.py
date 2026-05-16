@@ -350,8 +350,7 @@ class FastmailExporter:
                 )
                 anchor = page_ids[-1]
             position += len(page_ids)
-            total = query_result.get("total")
-            if not page_ids or (total is not None and position >= total):
+            if not page_ids:
                 break
 
     def effective_page_size(self, session: JmapSession) -> int:
