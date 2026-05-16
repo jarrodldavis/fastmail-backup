@@ -7,7 +7,6 @@ from typing import Annotated
 import typer
 
 from .config import ExportConfig
-from .dry_run import build_dry_run_export
 from .exporter import FastmailExporter
 from .jmap import FastmailJmapClient
 
@@ -32,13 +31,6 @@ def export(
             help="Output directory. Use /export inside Docker.",
         ),
     ] = Path(os.getenv("FASTMAIL_EXPORT_OUTPUT", "./export")),
-    dry_run: Annotated[
-        bool,
-        typer.Option(
-            "--dry-run",
-            help="Write a representative sample export without contacting Fastmail.",
-        ),
-    ] = False,
     page_size: Annotated[
         int,
         typer.Option(
@@ -84,19 +76,13 @@ def export(
         page_size=page_size,
         download_workers=download_workers,
         checkpoint_interval=checkpoint_interval,
-        dry_run=dry_run,
         quiet=quiet,
         resume=resume,
     )
 
-    if config.dry_run:
-        summary = build_dry_run_export(config.output)
-        typer.echo(f"Dry-run export complete: {summary.exported_messages} messages in {config.output}")
-        return
-
     token = resolve_api_token()
     if token is None:
-        raise typer.BadParameter("FASTMAIL_API_TOKEN is required unless --dry-run is used.")
+        raise typer.BadParameter("FASTMAIL_API_TOKEN is required.")
 
     client = FastmailJmapClient(token=token)
     progress = None if config.quiet else echo_progress

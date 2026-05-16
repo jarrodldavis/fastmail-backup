@@ -81,15 +81,6 @@ The page size is capped automatically when the JMAP session advertises a lower
 `maxObjectsInGet` limit. Checkpoints are written every 1000 attempted messages
 by default; use `--checkpoint-interval 0` to disable periodic checkpoints.
 
-## Dry Run
-
-Dry-run writes a complete sample export without contacting Fastmail or requiring
-a token:
-
-```sh
-docker compose run --rm app export --dry-run --output /export
-```
-
 ## Tests
 
 ```sh

@@ -13,7 +13,6 @@ from fastmail_backup.exporter import (
     PageExportInterrupted,
     build_message_record,
 )
-from fastmail_backup.dry_run import DryRunJmapClient, build_dry_run_export
 from fastmail_backup.jmap import JmapSession
 
 
@@ -542,24 +541,6 @@ def test_exporter_no_resume_preserves_existing_eml_when_atomic_replace_fails(mon
     assert client.download_count == 2
     assert path.read_bytes() == old_raw
     assert "replace failed" in (tmp_path / "errors.ndjson").read_text()
-
-
-def test_dry_run_writes_expected_tree(tmp_path: Path) -> None:
-    summary = build_dry_run_export(tmp_path)
-    assert summary.exported_messages == 3
-    assert (tmp_path / "manifest.json").exists()
-    assert (tmp_path / "mailboxes.json").exists()
-    assert (tmp_path / "messages.ndjson").exists()
-    assert len(list((tmp_path / "mail").rglob("*.eml"))) == 3
-    assert len(list((tmp_path / "mail").rglob("*.json"))) == 3
-
-
-def test_dry_run_client_supports_anchor_paging(tmp_path: Path) -> None:
-    summary = FastmailExporter(DryRunJmapClient(), page_size=1).export(tmp_path)
-    ids = [json.loads(line)["id"] for line in (tmp_path / "messages.ndjson").read_text().splitlines()]
-
-    assert summary.exported_messages == 3
-    assert ids == ["e1", "e2", "e3"]
 
 
 def email_export_time():
