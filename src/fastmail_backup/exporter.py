@@ -50,6 +50,7 @@ class ExportSummary:
     run_id: str = ""
     run_dir: Path = Path()
     skipped_messages: int = 0
+    blob_clients: int = 1
     elapsed_seconds: float = 0.0
     messages_per_second: float = 0.0
     interrupted: bool = False
@@ -304,6 +305,7 @@ class FastmailExporter:
             exported_messages=len(records),
             failed_messages=len(errors),
             skipped_messages=skipped_messages,
+            blob_clients=client_blob_clients(self.client),
             elapsed_seconds=elapsed_seconds,
             messages_per_second=messages_per_second(attempted_messages - skipped_messages, elapsed_seconds),
             interrupted=interrupted,
@@ -682,12 +684,18 @@ class FastmailExporter:
             "checkpoint": checkpoint,
             "attempted_messages": attempted_messages,
             "download_workers": self.download_workers,
+            "blob_clients": client_blob_clients(self.client),
             "elapsed_seconds": round(elapsed_seconds, 3),
             "messages_per_second": round(messages_per_second(attempted_messages - skipped_messages, elapsed_seconds), 3),
             "metrics": self.metrics.snapshot(),
         }
         write_json(output_dir / "runs" / run_id / "manifest.json", manifest)
         write_json(output_dir / "manifest.json", manifest)
+
+
+def client_blob_clients(client: Any) -> int:
+    value = getattr(client, "blob_clients", 1)
+    return value if isinstance(value, int) and value > 0 else 1
 
 
 def build_message_record(

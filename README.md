@@ -71,10 +71,13 @@ download again.
 Messages are scanned oldest-first so new incoming mail is encountered at the
 end of a run rather than shifting the already-resumed historical pages.
 
-Raw message downloads run concurrently with a balanced default of 8 workers:
+Raw message downloads run concurrently with a balanced default of 8 workers.
+An experimental `--blob-clients` option can spread blob downloads across a
+small pool of HTTP clients while keeping JMAP metadata calls on the primary
+client:
 
 ```sh
-docker compose run --rm app export --download-workers 8 --page-size 500 --output /export
+docker compose run --rm app export --download-workers 8 --blob-clients 1 --page-size 500 --output /export
 ```
 
 The page size is capped automatically when the JMAP session advertises a lower

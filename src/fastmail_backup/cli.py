@@ -46,6 +46,14 @@ def export(
             help="Concurrent raw message downloads.",
         ),
     ] = int(os.getenv("FASTMAIL_EXPORT_DOWNLOAD_WORKERS", "8")),
+    blob_clients: Annotated[
+        int,
+        typer.Option(
+            "--blob-clients",
+            min=1,
+            help="HTTP client pools used for raw message downloads.",
+        ),
+    ] = int(os.getenv("FASTMAIL_EXPORT_BLOB_CLIENTS", "1")),
     checkpoint_interval: Annotated[
         int,
         typer.Option(
@@ -74,6 +82,7 @@ def export(
         output=output,
         page_size=page_size,
         download_workers=download_workers,
+        blob_clients=blob_clients,
         checkpoint_interval=checkpoint_interval,
         quiet=quiet,
         resume=resume,
@@ -83,17 +92,22 @@ def export(
     if token is None:
         raise typer.BadParameter("FASTMAIL_API_TOKEN is required.")
 
-    client = FastmailJmapClient(token=token)
+    client = FastmailJmapClient(token=token, blob_clients=config.blob_clients)
     progress = None if config.quiet else echo_progress
-    exporter = FastmailExporter(
-        client=client,
-        page_size=config.page_size,
-        progress=progress,
-        download_workers=config.download_workers,
-        resume=config.resume,
-        checkpoint_interval=config.checkpoint_interval,
-    )
-    summary = exporter.export(config.output)
+    try:
+        exporter = FastmailExporter(
+            client=client,
+            page_size=config.page_size,
+            progress=progress,
+            download_workers=config.download_workers,
+            resume=config.resume,
+            checkpoint_interval=config.checkpoint_interval,
+        )
+        summary = exporter.export(config.output)
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
     status = "interrupted" if summary.interrupted else "complete"
     typer.echo(
         f"Export {status}: "

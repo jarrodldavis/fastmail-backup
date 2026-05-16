@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -33,11 +34,25 @@ class FastmailJmapClient:
         timeout: float = 60.0,
         max_retries: int = 3,
         http_client: httpx.Client | None = None,
+        blob_clients: int = 1,
+        blob_http_clients: list[httpx.Client] | None = None,
     ) -> None:
         self.token = token
         self.session_url = session_url
+        self.timeout = timeout
         self.max_retries = max_retries
         self.http = http_client or httpx.Client(timeout=timeout, http2=True)
+        self._owned_http_clients: list[httpx.Client] = [] if http_client is not None else [self.http]
+        if blob_http_clients is not None:
+            self._blob_http_clients = blob_http_clients
+        elif blob_clients <= 1:
+            self._blob_http_clients = [self.http]
+        else:
+            self._blob_http_clients = [httpx.Client(timeout=timeout, http2=True) for _ in range(blob_clients)]
+            self._owned_http_clients.extend(self._blob_http_clients)
+        self.blob_clients = len(self._blob_http_clients)
+        self._blob_client_index = 0
+        self._blob_client_lock = threading.Lock()
         self._session: JmapSession | None = None
 
     @property
@@ -120,14 +135,45 @@ class FastmailJmapClient:
                 "name": name,
             },
         )
-        response = self._request_with_retries("GET", url, headers=self.headers)
+        response = self._request_with_retries(
+            "GET",
+            url,
+            http_client=self._next_blob_http_client(),
+            headers=self.headers,
+        )
         return response.content
 
-    def _request_with_retries(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+    def close(self) -> None:
+        for client in self._owned_http_clients:
+            client.close()
+
+    def __enter__(self) -> FastmailJmapClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        del exc_type, exc, traceback
+        self.close()
+
+    def _next_blob_http_client(self) -> httpx.Client:
+        if len(self._blob_http_clients) == 1:
+            return self._blob_http_clients[0]
+        with self._blob_client_lock:
+            client = self._blob_http_clients[self._blob_client_index]
+            self._blob_client_index = (self._blob_client_index + 1) % len(self._blob_http_clients)
+            return client
+
+    def _request_with_retries(
+        self,
+        method: str,
+        url: str,
+        http_client: httpx.Client | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        client = http_client or self.http
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                response = self.http.request(method, url, **kwargs)
+                response = client.request(method, url, **kwargs)
                 if response.status_code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
                     time.sleep(self._retry_delay(response, attempt))
                     continue

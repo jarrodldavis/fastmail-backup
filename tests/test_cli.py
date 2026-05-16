@@ -7,7 +7,7 @@ def test_export_cli_uses_fastmail_api_token_env(monkeypatch, tmp_path) -> None:
     seen = {}
 
     class FakeClient:
-        def __init__(self, token: str) -> None:
+        def __init__(self, token: str, **kwargs) -> None:
             seen["token"] = token
 
     class FakeExporter:
@@ -33,8 +33,8 @@ def test_export_cli_wires_progress_by_default(monkeypatch, tmp_path) -> None:
     seen = {}
 
     class FakeClient:
-        def __init__(self, token: str) -> None:
-            del token
+        def __init__(self, token: str, **kwargs) -> None:
+            del token, kwargs
 
     class FakeExporter:
         def __init__(self, client, **kwargs) -> None:
@@ -60,8 +60,8 @@ def test_export_cli_quiet_uses_no_progress(monkeypatch, tmp_path) -> None:
     seen = {}
 
     class FakeClient:
-        def __init__(self, token: str) -> None:
-            del token
+        def __init__(self, token: str, **kwargs) -> None:
+            del token, kwargs
 
     class FakeExporter:
         def __init__(self, client, **kwargs) -> None:
@@ -87,7 +87,7 @@ def test_export_cli_uses_1password_lookup(monkeypatch, tmp_path) -> None:
     seen = {}
 
     class FakeClient:
-        def __init__(self, token: str) -> None:
+        def __init__(self, token: str, **kwargs) -> None:
             seen["token"] = token
 
     class FakeExporter:
@@ -143,13 +143,14 @@ def test_export_cli_passes_performance_options(monkeypatch, tmp_path) -> None:
     seen = {}
 
     class FakeClient:
-        def __init__(self, token: str) -> None:
+        def __init__(self, token: str, **kwargs) -> None:
             del token
+            seen["client"] = kwargs
 
     class FakeExporter:
         def __init__(self, client, **kwargs) -> None:
             del client
-            seen.update(kwargs)
+            seen["exporter"] = kwargs
 
         def export(self, output):
             from fastmail_backup.exporter import ExportSummary
@@ -170,6 +171,8 @@ def test_export_cli_passes_performance_options(monkeypatch, tmp_path) -> None:
             "321",
             "--download-workers",
             "4",
+            "--blob-clients",
+            "3",
             "--checkpoint-interval",
             "777",
             "--no-resume",
@@ -177,16 +180,26 @@ def test_export_cli_passes_performance_options(monkeypatch, tmp_path) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert seen["page_size"] == 321
-    assert seen["download_workers"] == 4
-    assert seen["checkpoint_interval"] == 777
-    assert seen["resume"] is False
+    assert seen["client"]["blob_clients"] == 3
+    assert seen["exporter"]["page_size"] == 321
+    assert seen["exporter"]["download_workers"] == 4
+    assert seen["exporter"]["checkpoint_interval"] == 777
+    assert seen["exporter"]["resume"] is False
+
+
+def test_export_cli_rejects_invalid_blob_clients(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("FASTMAIL_API_TOKEN", "env-secret")
+
+    result = CliRunner().invoke(app, ["export", "--output", str(tmp_path), "--blob-clients", "0"])
+
+    assert result.exit_code != 0
+    assert "--blob-clients" in result.output
 
 
 def test_export_cli_exits_nonzero_when_export_has_failures(monkeypatch, tmp_path) -> None:
     class FakeClient:
-        def __init__(self, token: str) -> None:
-            del token
+        def __init__(self, token: str, **kwargs) -> None:
+            del token, kwargs
 
     class FakeExporter:
         def __init__(self, client, **kwargs) -> None:
@@ -209,8 +222,8 @@ def test_export_cli_exits_nonzero_when_export_has_failures(monkeypatch, tmp_path
 
 def test_export_cli_exits_nonzero_when_export_is_interrupted(monkeypatch, tmp_path) -> None:
     class FakeClient:
-        def __init__(self, token: str) -> None:
-            del token
+        def __init__(self, token: str, **kwargs) -> None:
+            del token, kwargs
 
     class FakeExporter:
         def __init__(self, client, **kwargs) -> None:
