@@ -29,7 +29,8 @@ make export-op
 ```
 
 That target runs `op run --env-file .env -- docker compose run ...` and forwards
-the resolved token into the container.
+the resolved token into the container. Plain `docker compose run ...` does not
+resolve `op://` references by itself.
 
 Build the image:
 
@@ -69,7 +70,9 @@ docker compose run --rm app export --download-workers 8 --page-size 500 --output
 
 The page size is capped automatically when the JMAP session advertises a lower
 `maxObjectsInGet` limit. Checkpoints are written every 1000 attempted messages
-by default; use `--checkpoint-interval 0` to disable periodic checkpoints.
+by default; use `--checkpoint-interval 0` to disable periodic checkpoints. These
+settings can also be configured in `.env` with `FASTMAIL_EXPORT_PAGE_SIZE`,
+`FASTMAIL_EXPORT_DOWNLOAD_WORKERS`, and `FASTMAIL_EXPORT_CHECKPOINT_INTERVAL`.
 
 ## Profiling
 
