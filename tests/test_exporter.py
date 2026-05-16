@@ -551,6 +551,33 @@ def test_exporter_resumes_same_size_eml_when_sidecar_has_no_sha256(tmp_path: Pat
     assert client.download_count == 0
 
 
+def test_exporter_records_failed_resume_sidecar_write_timing(monkeypatch, tmp_path: Path) -> None:
+    client = CountingClient(page_size=2)
+    FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+    sidecar = next((tmp_path / "mail").rglob("*__a__*.json"))
+
+    def failing_write_json(path: Path, data) -> None:
+        if path == sidecar:
+            time.sleep(0.001)
+            raise OSError("sidecar write failed")
+        from fastmail_backup.storage import write_json
+
+        write_json(path, data)
+
+    monkeypatch.setattr("fastmail_backup.exporter.write_json", failing_write_json)
+    client.download_count = 0
+
+    summary = FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)
+
+    assert summary.exported_messages == 1
+    assert summary.failed_messages == 1
+    assert summary.skipped_messages == 1
+    assert client.download_count == 0
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["metrics"]["seconds"]["sidecar_write"] > 0
+    assert "sidecar write failed" in (tmp_path / "errors.ndjson").read_text()
+
+
 def test_exporter_no_resume_preserves_existing_eml_when_atomic_replace_fails(monkeypatch, tmp_path: Path) -> None:
     client = CountingClient(page_size=2)
     FastmailExporter(client, page_size=2, download_workers=2).export(tmp_path)

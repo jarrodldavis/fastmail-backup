@@ -490,8 +490,10 @@ class FastmailExporter:
                     refreshed = self.refresh_existing_record(email, mailboxes, record, exported_at)
                     self.metrics.seconds("resume_refresh", time.monotonic() - refresh_started)
                     sidecar_write_started = time.monotonic()
-                    write_json(Path(refreshed["export"]["sidecar_path"]), refreshed)
-                    self.metrics.seconds("sidecar_write", time.monotonic() - sidecar_write_started)
+                    try:
+                        write_json(Path(refreshed["export"]["sidecar_path"]), refreshed)
+                    finally:
+                        self.metrics.seconds("sidecar_write", time.monotonic() - sidecar_write_started)
                     self.metrics.count("skipped_messages")
                     return MessageExportResult(index=index, email_id=email["id"], record=refreshed, skipped=True)
                 self.metrics.count("resume_misses")
