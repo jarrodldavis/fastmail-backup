@@ -171,9 +171,6 @@ def test_export_cli_passes_performance_options(monkeypatch, tmp_path) -> None:
             "321",
             "--download-workers",
             "4",
-            "--blob-clients",
-            "3",
-            "--no-http2",
             "--checkpoint-interval",
             "777",
             "--no-resume",
@@ -181,21 +178,11 @@ def test_export_cli_passes_performance_options(monkeypatch, tmp_path) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert seen["client"]["blob_clients"] == 3
-    assert seen["client"]["http2"] is False
+    assert seen["client"] == {}
     assert seen["exporter"]["page_size"] == 321
     assert seen["exporter"]["download_workers"] == 4
     assert seen["exporter"]["checkpoint_interval"] == 777
     assert seen["exporter"]["resume"] is False
-
-
-def test_export_cli_rejects_invalid_blob_clients(monkeypatch, tmp_path) -> None:
-    monkeypatch.setenv("FASTMAIL_API_TOKEN", "env-secret")
-
-    result = CliRunner().invoke(app, ["export", "--output", str(tmp_path), "--blob-clients", "0"])
-
-    assert result.exit_code != 0
-    assert "--blob-clients" in result.output
 
 
 def test_export_cli_exits_nonzero_when_export_has_failures(monkeypatch, tmp_path) -> None:
