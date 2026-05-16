@@ -94,6 +94,27 @@ def test_exporter_uses_combined_query_get_pages(tmp_path: Path) -> None:
     assert len(list((tmp_path / "mail").rglob("*.eml"))) == 2
 
 
+def test_exporter_writes_run_history_metadata(tmp_path: Path) -> None:
+    client = ManyMessagesClient(message_count=2)
+
+    summary = FastmailExporter(client, page_size=2).export(tmp_path)
+
+    assert summary.run_id
+    assert summary.run_dir == tmp_path / "runs" / summary.run_id
+    assert (tmp_path / "manifest.json").exists()
+    assert (tmp_path / "messages.ndjson").exists()
+    assert (tmp_path / "threads.ndjson").exists()
+    assert (tmp_path / "errors.ndjson").exists()
+    assert not (summary.run_dir / "messages.ndjson").exists()
+    assert not (summary.run_dir / "threads.ndjson").exists()
+    root_manifest = json.loads((tmp_path / "manifest.json").read_text())
+    run_manifest = json.loads((summary.run_dir / "manifest.json").read_text())
+    assert root_manifest == run_manifest
+    assert root_manifest["run_id"] == summary.run_id
+    assert root_manifest["run_dir"] == str(summary.run_dir)
+    assert (summary.run_dir / "errors.ndjson").read_text() == (tmp_path / "errors.ndjson").read_text()
+
+
 def test_exporter_reports_progress_events(tmp_path: Path) -> None:
     messages: list[str] = []
     client = ManyMessagesClient(message_count=100)
@@ -221,6 +242,8 @@ def test_exporter_records_sigterm_and_writes_partial_indexes(tmp_path: Path) -> 
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["interrupted"] is True
     assert manifest["checkpoint"] is False
+    assert json.loads((summary.run_dir / "manifest.json").read_text())["interrupted"] is True
+    assert '"signal": "SIGTERM"' in (summary.run_dir / "errors.ndjson").read_text()
     errors = (tmp_path / "errors.ndjson").read_text()
     assert '"stage": "interrupted"' in errors
     assert '"signal": "SIGTERM"' in errors
@@ -245,6 +268,9 @@ def test_exporter_checkpoints_indexes_before_final_write(tmp_path: Path) -> None
     assert manifest["download_workers"] == 8
     assert manifest["elapsed_seconds"] >= 0
     assert manifest["messages_per_second"] >= 0
+    run_manifest = json.loads((summary.run_dir / "manifest.json").read_text())
+    assert run_manifest["checkpoint"] is False
+    assert run_manifest["run_id"] == summary.run_id
 
 
 def test_exporter_honors_sigterm_after_checkpoint_boundary(tmp_path: Path) -> None:

@@ -46,6 +46,8 @@ class ExportSummary:
     output_dir: Path
     exported_messages: int
     failed_messages: int
+    run_id: str = ""
+    run_dir: Path = Path()
     skipped_messages: int = 0
     elapsed_seconds: float = 0.0
     messages_per_second: float = 0.0
@@ -117,6 +119,8 @@ class FastmailExporter:
 
     def export(self, output_dir: Path) -> ExportSummary:
         started_at = utc_now()
+        run_id = run_id_from_datetime(started_at)
+        run_dir = output_dir / "runs" / run_id
         started_monotonic = time.monotonic()
         output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -191,6 +195,7 @@ class FastmailExporter:
                             thread_rows,
                             errors,
                             started_at,
+                            run_id=run_id,
                             interrupted=False,
                             checkpoint=True,
                             attempted_messages=attempted_messages,
@@ -258,6 +263,7 @@ class FastmailExporter:
             thread_rows,
             errors,
             started_at,
+            run_id=run_id,
             interrupted=interrupted,
             checkpoint=False,
             attempted_messages=attempted_messages,
@@ -267,6 +273,8 @@ class FastmailExporter:
         elapsed_seconds = time.monotonic() - started_monotonic
         return ExportSummary(
             output_dir=output_dir,
+            run_id=run_id,
+            run_dir=run_dir,
             exported_messages=len(records),
             failed_messages=len(errors),
             skipped_messages=skipped_messages,
@@ -577,6 +585,7 @@ class FastmailExporter:
         thread_rows: dict[str, list[str]],
         errors: list[dict[str, Any]],
         started_at: datetime,
+        run_id: str,
         interrupted: bool = False,
         checkpoint: bool = False,
         attempted_messages: int = 0,
@@ -586,6 +595,8 @@ class FastmailExporter:
         finished_at = utc_now()
         manifest = {
             "export_version": 1,
+            "run_id": run_id,
+            "run_dir": str(output_dir / "runs" / run_id),
             "started_at": started_at.isoformat().replace("+00:00", "Z"),
             "finished_at": finished_at.isoformat().replace("+00:00", "Z"),
             "username": session.username,
@@ -605,6 +616,8 @@ class FastmailExporter:
         write_ndjson(output_dir / "messages.ndjson", records)
         write_ndjson(output_dir / "threads.ndjson", build_thread_rows(thread_rows))
         write_ndjson(output_dir / "errors.ndjson", errors)
+        write_ndjson(output_dir / "runs" / run_id / "errors.ndjson", errors)
+        write_json(output_dir / "runs" / run_id / "manifest.json", manifest)
         write_json(output_dir / "manifest.json", manifest)
 
 
@@ -689,6 +702,10 @@ def raise_if_stop_requested(stop_requested: StopRequested) -> None:
 
 def format_total(total: int | None) -> str:
     return str(total) if total is not None else "?"
+
+
+def run_id_from_datetime(value: datetime) -> str:
+    return value.strftime("%Y%m%dT%H%M%S%fZ")
 
 
 def messages_per_second(attempted_messages: int, elapsed_seconds: float) -> float:

@@ -111,6 +111,8 @@ mailboxes.json
 messages.ndjson
 threads.ndjson
 errors.ndjson
+runs/<runId>/manifest.json
+runs/<runId>/errors.ndjson
 mail/YYYY/MM/YYYY-MM-DDTHHMMSSZ__<encodedEmailId>__<slug>.eml
 mail/YYYY/MM/YYYY-MM-DDTHHMMSSZ__<encodedEmailId>__<slug>.json
 ```
@@ -120,6 +122,9 @@ is authoritative for labels, mailbox ids, keywords, pin status, snooze status,
 memo status, hashes, and export audit metadata.
 JMAP email ids are percent-encoded in filenames so distinct ids cannot collapse
 to the same path.
+The root manifest and NDJSON files are the latest export view. Timestamped
+`runs/<runId>/` directories keep lightweight per-run manifest and error history
+without duplicating the large message and thread indexes.
 
 ## Fastmail Feature Notes
 
