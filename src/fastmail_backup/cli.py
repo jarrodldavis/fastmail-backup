@@ -15,6 +15,13 @@ OP_ITEM_ENV = "FASTMAIL_API_TOKEN_1PASSWORD_ITEM"
 OP_FIELD_ENV = "FASTMAIL_API_TOKEN_1PASSWORD_FIELD"
 
 
+def env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
 @app.callback()
 def main() -> None:
     """Fastmail backup command group."""
@@ -54,6 +61,13 @@ def export(
             help="HTTP client pools used for raw message downloads.",
         ),
     ] = int(os.getenv("FASTMAIL_EXPORT_BLOB_CLIENTS", "1")),
+    http2: Annotated[
+        bool,
+        typer.Option(
+            "--http2/--no-http2",
+            help="Enable HTTP/2 for Fastmail HTTP requests.",
+        ),
+    ] = env_bool("FASTMAIL_EXPORT_HTTP2", True),
     checkpoint_interval: Annotated[
         int,
         typer.Option(
@@ -83,6 +97,7 @@ def export(
         page_size=page_size,
         download_workers=download_workers,
         blob_clients=blob_clients,
+        http2=http2,
         checkpoint_interval=checkpoint_interval,
         quiet=quiet,
         resume=resume,
@@ -92,7 +107,7 @@ def export(
     if token is None:
         raise typer.BadParameter("FASTMAIL_API_TOKEN is required.")
 
-    client = FastmailJmapClient(token=token, blob_clients=config.blob_clients)
+    client = FastmailJmapClient(token=token, blob_clients=config.blob_clients, http2=config.http2)
     progress = None if config.quiet else echo_progress
     try:
         exporter = FastmailExporter(

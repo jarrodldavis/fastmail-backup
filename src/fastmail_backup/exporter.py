@@ -51,6 +51,7 @@ class ExportSummary:
     run_dir: Path = Path()
     skipped_messages: int = 0
     blob_clients: int = 1
+    http2: bool = True
     elapsed_seconds: float = 0.0
     messages_per_second: float = 0.0
     interrupted: bool = False
@@ -306,6 +307,7 @@ class FastmailExporter:
             failed_messages=len(errors),
             skipped_messages=skipped_messages,
             blob_clients=client_blob_clients(self.client),
+            http2=client_http2(self.client),
             elapsed_seconds=elapsed_seconds,
             messages_per_second=messages_per_second(attempted_messages - skipped_messages, elapsed_seconds),
             interrupted=interrupted,
@@ -685,6 +687,7 @@ class FastmailExporter:
             "attempted_messages": attempted_messages,
             "download_workers": self.download_workers,
             "blob_clients": client_blob_clients(self.client),
+            "http2": client_http2(self.client),
             "elapsed_seconds": round(elapsed_seconds, 3),
             "messages_per_second": round(messages_per_second(attempted_messages - skipped_messages, elapsed_seconds), 3),
             "metrics": self.metrics.snapshot(),
@@ -696,6 +699,11 @@ class FastmailExporter:
 def client_blob_clients(client: Any) -> int:
     value = getattr(client, "blob_clients", 1)
     return value if isinstance(value, int) and value > 0 else 1
+
+
+def client_http2(client: Any) -> bool:
+    value = getattr(client, "http2", True)
+    return value if isinstance(value, bool) else True
 
 
 def build_message_record(

@@ -173,6 +173,7 @@ def test_export_cli_passes_performance_options(monkeypatch, tmp_path) -> None:
             "4",
             "--blob-clients",
             "3",
+            "--no-http2",
             "--checkpoint-interval",
             "777",
             "--no-resume",
@@ -181,6 +182,7 @@ def test_export_cli_passes_performance_options(monkeypatch, tmp_path) -> None:
 
     assert result.exit_code == 0, result.output
     assert seen["client"]["blob_clients"] == 3
+    assert seen["client"]["http2"] is False
     assert seen["exporter"]["page_size"] == 321
     assert seen["exporter"]["download_workers"] == 4
     assert seen["exporter"]["checkpoint_interval"] == 777

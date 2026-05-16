@@ -280,6 +280,7 @@ def test_exporter_checkpoints_indexes_before_final_write(tmp_path: Path) -> None
     assert manifest["skipped_messages"] == 0
     assert manifest["download_workers"] == 8
     assert manifest["blob_clients"] == 1
+    assert manifest["http2"] is True
     assert manifest["elapsed_seconds"] >= 0
     assert manifest["messages_per_second"] >= 0
     assert manifest["metrics"]["counts"]["checkpoint_writes"] == 1

@@ -36,19 +36,21 @@ class FastmailJmapClient:
         http_client: httpx.Client | None = None,
         blob_clients: int = 1,
         blob_http_clients: list[httpx.Client] | None = None,
+        http2: bool = True,
     ) -> None:
         self.token = token
         self.session_url = session_url
         self.timeout = timeout
         self.max_retries = max_retries
-        self.http = http_client or httpx.Client(timeout=timeout, http2=True)
+        self.http2 = http2
+        self.http = http_client or httpx.Client(timeout=timeout, http2=http2)
         self._owned_http_clients: list[httpx.Client] = [] if http_client is not None else [self.http]
         if blob_http_clients is not None:
             self._blob_http_clients = blob_http_clients
         elif blob_clients <= 1:
             self._blob_http_clients = [self.http]
         else:
-            self._blob_http_clients = [httpx.Client(timeout=timeout, http2=True) for _ in range(blob_clients)]
+            self._blob_http_clients = [httpx.Client(timeout=timeout, http2=http2) for _ in range(blob_clients)]
             self._owned_http_clients.extend(self._blob_http_clients)
         self.blob_clients = len(self._blob_http_clients)
         self._blob_client_index = 0

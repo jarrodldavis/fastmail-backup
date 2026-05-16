@@ -163,6 +163,15 @@ def test_close_closes_owned_blob_clients() -> None:
     assert all(http_client.is_closed for http_client in owned_clients)
 
 
+def test_client_records_http2_setting() -> None:
+    client = FastmailJmapClient(token="secret", http2=False)
+
+    try:
+        assert client.http2 is False
+    finally:
+        client.close()
+
+
 def session_response() -> httpx.Response:
     return httpx.Response(
         200,
