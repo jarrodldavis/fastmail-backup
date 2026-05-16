@@ -15,6 +15,7 @@ services:
       context: .
       target: dev
     volumes:
+      - .:/app
       - ./export:/export
     working_dir: /app
 
